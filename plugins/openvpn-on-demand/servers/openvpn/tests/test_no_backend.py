@@ -19,35 +19,43 @@ from mcp.types import TextContent
 
 from _fakes import FakeSessionManager
 from openvpn_mcp import ovpn2
+from openvpn_mcp import ovpn2_helper as helper
 
 
 class Host:
-    """What the server finds on a host with neither client, and the two ways one can arrive while it runs."""
+    """What the server finds on a host with systemd and neither client, and the ways a client can arrive while it runs."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, server: Any) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, server: Any, tmp_path: Path) -> None:
         self._monkeypatch = monkeypatch
         self._modules = {name: sys.modules[name] for name in ("dbus", "openvpn3")}  # conftest's stand-ins
-        monkeypatch.delenv(server.BACKEND_ENV, raising=False)
+        self._openvpn = tmp_path / "openvpn"  # stands in for /usr/sbin/openvpn; absent until install_openvpn2()
         for name in self._modules:
             monkeypatch.setitem(sys.modules, name, None)  # `import dbus` raises ImportError
             monkeypatch.setattr(server, name, None)
         monkeypatch.setattr(server, "_DBUS_ERRORS", (RuntimeError,))
         monkeypatch.setattr(server, "BACKEND", None)
-        monkeypatch.setattr(server.shutil, "which", lambda name: None)  # no openvpn3 CLI either
-        monkeypatch.setattr(ovpn2, "available", lambda: False)
+        monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None)  # no openvpn3 CLI
+        monkeypatch.setattr(helper, "OPENVPN", str(self._openvpn))
         monkeypatch.setattr(ovpn2, "sessions", lambda: [])
 
-    def install_openvpn2(self) -> None:
-        self._monkeypatch.setattr(ovpn2, "available", lambda: True)
+    def install_openvpn2(self, version: tuple[int, int, int] = (2, 6, 12)) -> None:
+        self._openvpn.touch()
+        text = f"OpenVPN {'.'.join(map(str, version))} x86_64-pc-linux-gnu"
+        self._monkeypatch.setattr(helper, "openvpn_version", lambda: (version, text))
 
-    def install_openvpn3(self) -> None:
+    def install_openvpn3(self) -> FakeSessionManager:
+        """Both modules import from now on. Returns the session manager the `openvpn3` module hands out: the server
+        only reaches it if it holds the modules it imported late."""
+        sessions = FakeSessionManager()
+        self._monkeypatch.setattr(self._modules["openvpn3"], "SessionManager", lambda _bus: sessions)
         for name, module in self._modules.items():
             self._monkeypatch.setitem(sys.modules, name, module)
+        return sessions
 
 
 @pytest.fixture
-def host(monkeypatch, server) -> Host:
-    return Host(monkeypatch, server)
+def host(monkeypatch, server, tmp_path) -> Host:
+    return Host(monkeypatch, server, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -73,10 +81,9 @@ def test_openvpn2_installed_while_the_server_runs_is_used_by_the_next_call(serve
     assert (result.status, result.backend, result.session_count) == ("ok", "openvpn2", 0)
 
 
-def test_openvpn3_installed_while_the_server_runs_is_used_by_the_next_call(server, host, wire_managers):
-    _, sessions = wire_managers(session_mgr=FakeSessionManager())
+def test_openvpn3_installed_while_the_server_runs_is_used_by_the_next_call(server, host):
     assert server.vpn_status().status == "error"
-    host.install_openvpn3()
+    sessions = host.install_openvpn3()
     result = server.vpn_status()
     assert (result.status, result.backend) == ("ok", "openvpn3")
     # The modules' own exception is part of the failure surface again: a D-Bus error is an answer, not a crash.
@@ -92,6 +99,32 @@ def test_a_backend_once_found_is_kept(server, host):
     assert server.vpn_status().backend == "openvpn2"
 
 
+def test_an_openvpn2_the_backend_cannot_drive_is_not_taken_for_a_client(server, host):
+    # Ubuntu 22.04's openvpn is 2.5, and the helper refuses every connect with it. Taken for a backend it would also
+    # be kept, and the openvpn3 the user installs next would never be looked for.
+    host.install_openvpn2(version=(2, 5, 9))
+    result = server.vpn_status()
+    assert result.status == "error" and "no VPN backend found" in result.message
+    assert "OpenVPN 2.5.9 is not a version this backend supports (2.6.x)" in result.message
+    host.install_openvpn3()
+    assert server.vpn_status().backend == "openvpn3"
+
+
+def test_an_openvpn2_upgraded_to_a_supported_version_is_used_by_the_next_call(server, host):
+    host.install_openvpn2(version=(2, 5, 9))
+    assert server.vpn_status().status == "error"
+    host.install_openvpn2(version=(2, 6, 12))
+    assert server.vpn_status().backend == "openvpn2"
+
+
+def test_forcing_openvpn2_onto_a_version_it_cannot_drive_names_the_version(server, host, monkeypatch):
+    monkeypatch.setenv(server.BACKEND_ENV, "openvpn2")
+    host.install_openvpn2(version=(2, 5, 9))
+    result = server.vpn_status()
+    assert result.status == "error" and f"{server.BACKEND_ENV}=openvpn2" in result.message
+    assert "OpenVPN 2.5.9 is not a version this backend supports (2.6.x)" in result.message
+
+
 # The interpreter the launcher starts, on a host with neither client; `openvpn` appears once the marker file exists.
 SERVER_ON_A_HOST_WITHOUT_A_CLIENT = """
 import os, pathlib, shutil, sys
@@ -103,6 +136,7 @@ pathlib.Path.is_file = lambda self: installed.exists() if str(self) == "/usr/sbi
 shutil.which = lambda name, *a, **kw: {"systemctl": "/usr/bin/systemctl", "openvpn3": None}.get(name, real_which(name, *a, **kw))
 from openvpn_mcp import ovpn2, server
 ovpn2.sessions = lambda: []
+ovpn2.helper.openvpn_version = lambda: ((2, 6, 12), "OpenVPN 2.6.12")
 server.main()
 """
 

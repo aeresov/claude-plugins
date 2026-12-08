@@ -49,6 +49,13 @@ def server():
     return _server
 
 
+@pytest.fixture(autouse=True)
+def _no_backend_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backend forced in the developer's shell must not reach the tests: with OPENVPN_OD_BACKEND=openvpn2 on a host
+    that has OpenVPN 2, the tool tests written for the faked openvpn3 backend would run real systemctl and sudo."""
+    monkeypatch.delenv(_server.BACKEND_ENV, raising=False)
+
+
 @pytest.fixture
 def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip the wall-clock sleeps in poll loops so tests stay sub-millisecond."""

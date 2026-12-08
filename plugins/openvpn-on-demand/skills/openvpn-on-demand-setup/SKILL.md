@@ -18,7 +18,7 @@ Run checks 1–4. Check 1 decides the backend (openvpn3, else OpenVPN 2); for th
 
 Then run check 9 without a hostname — exactly `python3 "<plugin-root>/servers/openvpn/src/openvpn_mcp/dnscheck.py"`. On WARN or FAIL print its output but **don't stop**; its root-only fix goes in the summary.
 
-Then run check 10: call the plugin's `vpn_status` tool once, as the checklist says. On FAIL print its remediation but **don't stop**: the settings file is worth writing either way, and the remediation goes in the summary. Passing checks 1–4 doesn't show this — a server that failed when the plugin was installed is not started again by fixing the host.
+Then run check 10: call the plugin's `vpn_status` tool once, as the checklist says. On FAIL print what the checklist gives for it (the remediation, or the tool's own message) but **don't stop**: the settings file is worth writing either way, and the same text goes in the summary. Passing checks 1–4 doesn't show this — a server that failed when the plugin was installed is not started again by fixing the host.
 
 ### 2. Existing settings file?
 Run check 5. If the file exists, Read it, show its frontmatter, and ask the user: *Keep as-is* / *Reconfigure (overwrite)* / *Abort*. Stop on Keep or Abort.
@@ -80,6 +80,6 @@ Print the path written, the mode, and what the user still owes:
 - BYO → openvpn3: the `config-import` line again if the profile isn't imported. openvpn2: the `sudo install … /etc/openvpn/client/<profile_name>.conf` line from check 7 (it could not be checked).
 - openvpn3 only: check 4 borderline / skipped → the netcfg note again.
 - Check 9 WARN / FAIL → its fix lines again, and say that until they're applied programs may not resolve private names even with the tunnel up.
-- Check 10 FAIL → its remediation again, and say that no `vpn_*` tool works in this session until that is fixed.
+- Check 10 FAIL → what it printed again, and say that the VPN tools won't work in this session until that is fixed.
 
-End with: "Done. No restart needed — the skill re-reads this file every turn. Run `openvpn-on-demand-doctor` any time to re-check." If check 10 failed, end instead with: "The settings file is written, but the plugin's MCP server isn't answering in this session, so the VPN tools won't work until the fix for check 10 above is done. Run `openvpn-on-demand-doctor` to re-check." Add that asking the assistant for something VPN-gated triggers the skill, that the assistant decides per operation, and that a line in the project's `AGENTS.md` / `CLAUDE.md` marking resources VPN-only covers what it can't recognise from the command (a host in a config file, another plugin's calls).
+End with: "Done. No restart needed — the skill re-reads this file every turn. Run `openvpn-on-demand-doctor` any time to re-check." If check 10 failed, end instead with: "The settings file is written, but check 10 failed, so the VPN tools won't work in this session until what it reported above is fixed. Run `openvpn-on-demand-doctor` to re-check." Add that asking the assistant for something VPN-gated triggers the skill, that the assistant decides per operation, and that a line in the project's `AGENTS.md` / `CLAUDE.md` marking resources VPN-only covers what it can't recognise from the command (a host in a config file, another plugin's calls).

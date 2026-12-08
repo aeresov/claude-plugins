@@ -91,7 +91,7 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
 
 ### 10. MCP server answers
 - Call the plugin's `vpn_status` tool. It only lists tunnels; it starts, stops and changes nothing. In Claude Code its full name is `mcp__plugin_openvpn-on-demand_openvpn__vpn_status`; if no `vpn_*` tool is in the session, search the tools for `openvpn` once before calling it absent.
-- PASS → `status: "ok"`. Its `backend` is the one the server drives; where that differs from check 1 (`OPENVPN_OD_BACKEND` is set), say so.
+- PASS → `status: "ok"`. Its `backend` is the one the server drives; where that differs from check 1, say so and why: either `OPENVPN_OD_BACKEND` is set, or the server found the other client first and keeps it until the client is restarted.
 - FAIL (`status: "error"`) → print its `message` as-is: the server runs and says what it is missing.
 - FAIL (no such tool, or the client says the server isn't connected) → "The plugin's MCP server isn't running in this session, so no `vpn_*` tool exists. A missing VPN client is not the cause: the server starts without one. To see why it doesn't start, run in a terminal:
   ```bash

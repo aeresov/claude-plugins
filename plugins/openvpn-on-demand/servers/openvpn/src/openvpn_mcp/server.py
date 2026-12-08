@@ -75,8 +75,10 @@ def _select_backend() -> str:
         if wanted not in have:
             raise NoBackend(f"{BACKEND_ENV}={wanted!r} is not a backend; use 'openvpn3' or 'openvpn2'. {_ENV_IS_FIXED}.")
         if not have[wanted]:
+            found = ovpn2.version_problem() if wanted == "openvpn2" else None
             raise NoBackend(
-                f"{BACKEND_ENV}={wanted} was asked for, but that backend isn't installed on this host. Install it, {_CALL_AGAIN}. Or pick the other backend: {_ENV_IS_FIXED}."
+                f"{BACKEND_ENV}={wanted} was asked for, but that backend isn't usable on this host. {found + ' ' if found else ''}"
+                f"Install it, {_CALL_AGAIN}. Or pick the other backend: {_ENV_IS_FIXED}."
             )
         return wanted
     if have["openvpn3"]:
@@ -87,12 +89,15 @@ def _select_backend() -> str:
         raise NoBackend(
             "openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported. Install the 'python3-dbus' and 'openvpn3-client' "
             f"system packages, {_CALL_AGAIN}. If both are installed, the server's venv doesn't see system site-packages: delete "
-            f"servers/openvpn/.venv and restart the client to have it rebuilt. To use OpenVPN 2 on this host instead, set {BACKEND_ENV}=openvpn2."
+            "servers/openvpn/.venv and restart the client to have it rebuilt. Where /usr/bin/python3 is older than 3.10 that can't help: "
+            f"the server runs on a Python of its own there and can't use openvpn3. To use OpenVPN 2 on this host instead, set {BACKEND_ENV}=openvpn2."
         )
     if have["openvpn2"]:
         return "openvpn2"
+    found = ovpn2.version_problem()  # an OpenVPN 2 is there, in a version the backend doesn't drive
     raise NoBackend(
-        "no VPN backend found. Install either openvpn3-linux ('openvpn3-client' plus 'python3-dbus'; the venv must see system site-packages) "
+        f"no VPN backend found. {found + ' ' if found else ''}"
+        "Install either openvpn3-linux ('openvpn3-client' plus 'python3-dbus'; the venv must see system site-packages) "
         f"or OpenVPN 2.6 (the distribution's 'openvpn' package, e.g. `sudo dnf install openvpn` on Amazon Linux 2023), {_CALL_AGAIN}."
     )
 

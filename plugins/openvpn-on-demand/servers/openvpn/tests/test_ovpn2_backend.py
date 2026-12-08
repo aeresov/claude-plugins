@@ -78,6 +78,33 @@ def ovpn_file(tmp_path) -> Path:
 # backend choice --------------------------------------------------------------
 
 
+def test_a_backend_forced_in_the_shell_does_not_reach_the_tests(server):
+    # conftest removes the variable. With OPENVPN_OD_BACKEND=openvpn2 exported on a host that has OpenVPN 2 and
+    # passwordless sudo, the tool tests written for the faked openvpn3 backend started real units as root.
+    assert server.BACKEND_ENV not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("binary", "systemctl", "version", "usable"),
+    [
+        (True, True, (2, 6, 12), True),
+        (False, True, (2, 6, 12), False),
+        (True, False, (2, 6, 12), False),  # tunnels are systemd units
+        (True, True, (2, 5, 9), False),  # the helper refuses to start a tunnel with it
+        (True, True, (2, 7, 0), False),
+        (True, True, None, False),  # it is there and doesn't run
+    ],
+)
+def test_openvpn2_counts_as_a_client_only_in_a_version_the_helper_drives(monkeypatch, tmp_path, binary, systemctl, version, usable):
+    openvpn = tmp_path / "openvpn"
+    if binary:
+        openvpn.touch()
+    monkeypatch.setattr(helper, "OPENVPN", str(openvpn))
+    monkeypatch.setattr(helper, "openvpn_version", lambda: (version, "OpenVPN x.y" if version else "exec format error"))
+    monkeypatch.setattr(ovpn2.shutil, "which", lambda name: "/usr/bin/systemctl" if systemctl else None)
+    assert ovpn2.available() is usable
+
+
 @pytest.mark.parametrize(
     ("env", "have_dbus", "have_openvpn2", "chosen"),
     [
@@ -158,6 +185,7 @@ pathlib.Path.is_file = lambda self: str(self) == "/usr/sbin/openvpn" or real_is_
 shutil.which = lambda name, *a, **kw: {"systemctl": "/usr/bin/systemctl", "openvpn3": None}.get(name, real_which(name, *a, **kw))
 from openvpn_mcp import ovpn2, server
 ovpn2.sessions = lambda: []
+ovpn2.helper.openvpn_version = lambda: ((2, 6, 12), "OpenVPN 2.6.12")
 print(server.vpn_status().model_dump_json())
 assert server.BACKEND == "openvpn2" and server.dbus is None, (server.BACKEND, server.dbus)
 """

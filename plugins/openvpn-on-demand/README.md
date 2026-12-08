@@ -94,7 +94,7 @@ A timeout or "could not resolve host" on something private usually means the tun
 
 ## OpenVPN 2 backend
 
-Used on hosts that have no openvpn3 at all and where `/usr/sbin/openvpn` exists. A host with openvpn3 installed stays on the openvpn3 backend — if its Python modules don't import there, the server says so and exits rather than quietly switching. `OPENVPN_OD_BACKEND=openvpn2` (or `openvpn3`) in the server's environment forces one on a host that has both. Supported: OpenVPN 2.6.x. Tested on Amazon Linux 2023.
+Used on hosts that have no openvpn3 at all and where `/usr/sbin/openvpn` exists in a supported version. A host with openvpn3 installed stays on the openvpn3 backend — if its Python modules don't import there, the server's tools say so rather than quietly switching. `OPENVPN_OD_BACKEND=openvpn2` (or `openvpn3`) in the server's environment forces one on a host that has both. Supported: OpenVPN 2.6.x. Tested on Amazon Linux 2023.
 
 **How a tunnel runs.** Each tunnel is one transient systemd unit, `openvpn-on-demand-<profile>.service`, running `/usr/sbin/openvpn` with only the capabilities the distribution's own client unit has. Once the tunnel is set up OpenVPN drops to the `openvpn` user where that account exists (the Fedora/RHEL/Amazon Linux package creates it). Debian's and Ubuntu's package creates none: there it keeps running as root and the connect result's `notes` says so; `sudo adduser --system --group openvpn` gives it an account to drop to. `systemctl status 'openvpn-on-demand-*'` and `journalctl -u openvpn-on-demand-<profile>` show it.
 
