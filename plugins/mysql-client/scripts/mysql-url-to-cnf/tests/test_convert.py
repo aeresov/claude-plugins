@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mysql_url_to_cnf import ini_value, url_to_cnf
+from mysql_url_to_cnf import client_flavor, ini_value, url_to_cnf
 
 MODULE = Path(__file__).resolve().parent.parent / "src" / "mysql_url_to_cnf" / "__init__.py"
 
@@ -99,6 +99,90 @@ def test_sslmode_already_mysql_form_passes_through():
     assert cnf["ssl-mode"] == "VERIFY_IDENTITY"
 
 
+CONNECTION_LINES = ["[client]", "host=h", "port=3306", 'user="u"', 'password="pw"', 'database="db"']
+
+
+@pytest.mark.parametrize(
+    "mode,tls_lines",
+    [
+        ("disable", ["skip-ssl"]),
+        ("prefer", ["ssl"]),
+        # MariaDB's client cannot insist on TLS without also checking the certificate, so `require` gets the stricter pair.
+        ("require", ["ssl", "ssl-verify-server-cert"]),
+        ("verify-ca", ["ssl", "ssl-verify-server-cert"]),
+        ("verify-full", ["ssl", "ssl-verify-server-cert"]),
+        ("verify-identity", ["ssl", "ssl-verify-server-cert"]),
+    ],
+)
+def test_mariadb_client_gets_its_own_tls_options(mode, tls_lines):
+    lines = url_to_cnf("mysql://u:pw@h/db?sslmode=" + mode, client="mariadb").splitlines()
+    assert lines == CONNECTION_LINES + tls_lines
+
+
+def test_mariadb_client_accepts_the_mysql_spelling_of_a_mode():
+    lines = url_to_cnf("mysql://u:pw@h/db?ssl-mode=VERIFY_IDENTITY", client="mariadb").splitlines()
+    assert lines == CONNECTION_LINES + ["ssl", "ssl-verify-server-cert"]
+
+
+def test_mariadb_client_without_sslmode_gets_no_tls_line():
+    assert url_to_cnf("mysql://u:pw@h/db", client="mariadb").splitlines() == CONNECTION_LINES
+
+
+def test_mariadb_client_rejects_a_mode_it_cannot_express():
+    # Dropping the line would silently turn a request for TLS into none at all.
+    with pytest.raises(ValueError, match="sslmode"):
+        url_to_cnf("mysql://u:pw@h/db?sslmode=bogus", client="mariadb")
+
+
+def test_mysql_client_still_gets_ssl_mode():
+    lines = url_to_cnf("mysql://u:pw@h/db?sslmode=verify-full", client="mysql").splitlines()
+    assert lines == CONNECTION_LINES + ["ssl-mode=VERIFY_IDENTITY"]
+
+
+@pytest.mark.parametrize(
+    "version_text,flavor",
+    [
+        ("mysql  Ver 15.1 Distrib 10.5.29-MariaDB, for Linux (aarch64) using  EditLine wrapper", "mariadb"),
+        ("mariadb from 11.4.2-MariaDB, client 15.2 for Linux (x86_64) using  EditLine wrapper", "mariadb"),
+        ("mysql  Ver 8.0.36 for Linux on x86_64 (MySQL Community Server - GPL)", "mysql"),
+        ("", "mysql"),
+    ],
+)
+def test_client_flavor_from_version_text(version_text, flavor):
+    assert client_flavor(version_text) == flavor
+
+
+def convert_with_client_on_path(tmp_path, version_line):
+    """Run the converter CLI with `mysql` on PATH replaced by a stub that prints `version_line` (None: no client at all)."""
+    if version_line is not None:
+        stub = tmp_path / "mysql"
+        stub.write_text("#!/bin/sh\necho '" + version_line + "'\n")
+        stub.chmod(0o755)
+    return subprocess.run(
+        [sys.executable, str(MODULE)],
+        input="mysql://u:pw@h/db?sslmode=verify-full",
+        capture_output=True,
+        text=True,
+        env={"PATH": str(tmp_path)},
+        check=True,
+    ).stdout.splitlines()
+
+
+def test_cli_writes_mariadb_options_when_the_installed_client_is_mariadb(tmp_path):
+    lines = convert_with_client_on_path(tmp_path, "mysql  Ver 15.1 Distrib 10.5.29-MariaDB, for Linux (aarch64) using  EditLine wrapper")
+    assert lines == CONNECTION_LINES + ["ssl", "ssl-verify-server-cert"]
+
+
+def test_cli_writes_ssl_mode_when_the_installed_client_is_mysql(tmp_path):
+    lines = convert_with_client_on_path(tmp_path, "mysql  Ver 8.0.36 for Linux on x86_64 (MySQL Community Server - GPL)")
+    assert lines == CONNECTION_LINES + ["ssl-mode=VERIFY_IDENTITY"]
+
+
+def test_cli_writes_ssl_mode_when_no_client_is_installed(tmp_path):
+    lines = convert_with_client_on_path(tmp_path, None)
+    assert lines == CONNECTION_LINES + ["ssl-mode=VERIFY_IDENTITY"]
+
+
 def test_surrounding_whitespace_stripped():
     assert parse(url_to_cnf("  mysql://u:pw@h/db\n"))["host"] == "h"
 
@@ -155,18 +239,21 @@ def test_client_option_parser_preserves_escaped_values(tmp_path):
     mysql = shutil.which("mysql")
     if mysql is None:
         pytest.skip("mysql client not installed")
-    isolated_parser = subprocess.run(
-        [mysql, "--no-defaults", "--no-login-paths", "--version"],
-        capture_output=True,
-        text=True,
-    )
-    if isolated_parser.returncode != 0:
-        # MariaDB's mysql alias lacks --no-login-paths; keep login-file isolation.
-        pytest.skip("client does not support isolated --no-login-paths parsing")
+    version = subprocess.run([mysql, "--version"], capture_output=True, text=True).stdout
+    if client_flavor(version) == "mariadb":
+        # MariaDB's client has no login-path file and no flag for one (it reports the flag as unknown yet still exits 0
+        # for --version, so the exit status can't tell the clients apart). --defaults-file alone isolates the parse.
+        isolation = []
+    else:
+        isolation = ["--no-login-paths"]
+        isolated_parser = subprocess.run([mysql, "--no-defaults", *isolation, "--version"], capture_output=True, text=True)
+        if isolated_parser.returncode != 0:
+            # An older MySQL client without --no-login-paths; keep login-file isolation.
+            pytest.skip("client does not support isolated --no-login-paths parsing")
     config = tmp_path / "client.cnf"
     config.write_text(url_to_cnf("mysql://reader:secret@h/db%23name%5Cpath%22tail"))
     result = subprocess.run(
-        [mysql, f"--defaults-file={config}", "--no-login-paths", "--print-defaults"],
+        [mysql, f"--defaults-file={config}", *isolation, "--print-defaults"],
         capture_output=True,
         text=True,
         check=True,
@@ -174,6 +261,26 @@ def test_client_option_parser_preserves_escaped_values(tmp_path):
     # --print-defaults only parses the synthetic config; it never connects.
     assert '--database=db#name\\path"tail' in result.stdout
     assert "--init-command=" not in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["disable", "prefer", "require", "verify-ca", "verify-full"])
+def test_installed_client_knows_every_option_the_cli_writes(tmp_path, mode):
+    mysql = shutil.which("mysql")
+    if mysql is None:
+        pytest.skip("mysql client not installed")
+    converted = subprocess.run(
+        [sys.executable, str(MODULE)],
+        input="mysql://reader:secret@h/db?sslmode=" + mode,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    config = tmp_path / "client.cnf"
+    config.write_text(converted.stdout)
+    # --help only parses the option file; it never connects. An option this client lacks is reported as "unknown variable".
+    result = subprocess.run([mysql, f"--defaults-file={config}", "--help"], capture_output=True, text=True)
+    assert "unknown variable" not in result.stderr
+    assert result.returncode == 0
 
 
 def test_main_cli_success():

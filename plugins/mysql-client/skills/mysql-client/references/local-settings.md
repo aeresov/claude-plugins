@@ -74,11 +74,13 @@ mysql://<user>:<password>@<host>[:<port>]/[<database>][?sslmode=<mode>]
 - **host** — required.
 - **port** — optional; defaults to `3306`.
 - **database** — optional; sets the default schema.
-- **`?sslmode=`** — optional; `disable` / `prefer` / `require` / `verify-ca` / `verify-full` map to MySQL's `--ssl-mode`. Other query parameters are ignored.
+- **`?sslmode=`** — optional; `disable` / `prefer` / `require` / `verify-ca` / `verify-full`. Written the way the installed `mysql` client spells it: MySQL's `ssl-mode=…`, or MariaDB's `skip-ssl` / `ssl` / `ssl-verify-server-cert`. With MariaDB's client `require` and `verify-ca` both become full certificate verification, because that client cannot insist on TLS any other way — see [`connecting.md`](connecting.md#mariadbs-client). Other query parameters are ignored.
 
 ## How the URL becomes a connection
 
 The bundled converter (`scripts/mysql-url-to-cnf/`) parses the URL into a `[client]` option-file block: it splits the userinfo on the **last** `@` (so a raw `@`, `:`, or `/` in the password survives), percent-decodes `user` / `password` / `database`, rejects control characters (including encoded newlines and NUL), and double-quotes each decoded value so a `#`, backslash, or space in the password can't corrupt the INI. A broken `connection_cmd` — empty output, make's recipe echo, anything that isn't a URL — makes the converter exit non-zero, so the failure surfaces instead of producing a garbage config.
+
+MySQL's and MariaDB's clients spell the TLS setting differently, and each stops on the other's spelling. So the converter runs `mysql --version` to learn which client will read the file and writes that client's options; with no `mysql` on `PATH` it writes MySQL's.
 
 URLs are assumed **percent-encoded** per the database-URL convention. The converter tolerates a raw `@` / `:` / `/` in a non-encoded password, but a literal `%` followed by two hex digits would be mis-decoded — percent-encode the password at the source if it can contain `%`.
 
