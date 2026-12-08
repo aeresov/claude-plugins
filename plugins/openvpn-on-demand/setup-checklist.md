@@ -1,8 +1,8 @@
 # Setup checklist (shared reference)
 
-Read by `openvpn-on-demand-setup` and `openvpn-on-demand-doctor`: the single source for the 9 checks and their remediation text. `doctor` reports them; `setup` reports, then fixes the ones it owns. Kept at the plugin root so it isn't a slash command.
+Read by `openvpn-on-demand-setup` and `openvpn-on-demand-doctor`: the single source for the 10 checks and their remediation text. `doctor` reports them; `setup` reports checks 1–9, then fixes the ones it owns. Kept at the plugin root so it isn't a slash command.
 
-All checks are read-only, need no `sudo`, and run from the project root.
+All checks are read-only, need no `sudo`, and run from the project root. Checks 1–9 are shell commands; check 10 is one call of the plugin's read-only `vpn_status` tool.
 
 ## Two backends
 
@@ -23,7 +23,7 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
   - openvpn3-linux — the `openvpn3-client` package (Debian/Ubuntu: `sudo apt install openvpn3-client`; Fedora/RHEL: enable the upstream OpenVPN 3 repo). It provides the D-Bus services and the `openvpn3` Python module the MCP server uses.
   - or OpenVPN 2.6 — the distribution's `openvpn` package (Amazon Linux 2023: `sudo dnf install openvpn`). The probe's `openvpn` field says what it found; versions other than 2.6.x aren't supported.
 
-  Then restart the client."
+  Nothing needs restarting afterwards: the MCP server looks for a client on every call until it has one."
 
 ### 2. Backend can be driven
 - **openvpn3** — Run: `python3 -c 'import dbus'` — PASS on exit 0.
@@ -41,7 +41,7 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
 
 ### 3. `uv` installed
 - Run: `uv --version` — PASS if it prints a version.
-- FAIL → "`uv` isn't on `PATH`. It runs the MCP server (`servers/openvpn/scripts/launch.sh`); without it no `vpn_*` tool exists. Install it (https://docs.astral.sh/uv/), then restart the client."
+- FAIL → "`uv` isn't on `PATH`. It runs the MCP server (`servers/openvpn/scripts/launch.sh`); without it no `vpn_*` tool exists. Install it (https://docs.astral.sh/uv/), then restart the client; check 10 tells whether the server is back."
 
 ### 4. Host ready for tunnels (once per machine)
 - **openvpn2** — PASS if the probe says `"systemd_run": true` (tunnels run as transient systemd units). There is no DNS step: this backend leaves DNS alone, and names resolve as they do without the tunnel (check 9 looks at that).
@@ -88,3 +88,13 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
 - PASS on exit 0 (including its `SKIP:` on hosts without systemd-resolved), WARN on 3, FAIL on 1. Exit 2 = hostname rejected: report it, rerun without one.
 - On a host without openvpn3 the script says the VPN leaves DNS alone and judges a hostname only by what programs get for it (a private address passes). It prints no fix there; nothing about that host's resolver needs changing.
 - WARN / FAIL → print the output as-is: what owns `/etc/resolv.conf`, what programs got, and the root-only fix for the user. Check 4 gets the tunnel's DNS *into* systemd-resolved; this checks that programs *ask* it. If Tailscale, a VPN client or NetworkManager owns `/etc/resolv.conf` and nsswitch has no `resolve`, private names fail or return `0.0.0.0` (clients then hit this machine or hang) while check 4 and `resolvectl query` look fine.
+
+### 10. MCP server answers (`doctor` only)
+- Call the plugin's `vpn_status` tool. It only lists tunnels; it starts, stops and changes nothing. In Claude Code its full name is `mcp__plugin_openvpn-on-demand_openvpn__vpn_status`; if no `vpn_*` tool is in the session, search the tools for `openvpn` once before calling it absent.
+- PASS → `status: "ok"`. Its `backend` is the one the server drives; where that differs from check 1 (`OPENVPN_OD_BACKEND` is set), say so.
+- FAIL (`status: "error"`) → print its `message` as-is: the server runs and says what it is missing.
+- FAIL (no such tool, or the client says the server isn't connected) → "The plugin's MCP server isn't running in this session, so no `vpn_*` tool exists. A missing VPN client is not the cause: the server starts without one. To see why it doesn't start, run in a terminal:
+  ```bash
+  bash "<plugin root>/servers/openvpn/scripts/launch.sh" </dev/null
+  ```
+  It prints the reason (`uv` not found: check 3; a failed download: its first start fetches Python packages), or the line `openvpn-mcp <version> … backend: …` and nothing else when it starts fine and only the client has to connect to it again. Then restart the client. Claude Code doesn't start a server that failed again for 15 minutes, in new sessions either (`Skipping connection (recent failure cached …)`)."

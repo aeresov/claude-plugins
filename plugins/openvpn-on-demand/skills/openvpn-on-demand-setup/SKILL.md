@@ -9,7 +9,7 @@ In Codex, select `$openvpn-on-demand:openvpn-on-demand-setup` or `$openvpn-on-de
 
 You are running `openvpn-on-demand-setup`, an interactive configurator. Write **only** `.claude/openvpn-on-demand.local.md` and, if needed, a `.gitignore` line. **Never** run anything privileged, import an openvpn3 config, or call a `vpn_*` MCP tool.
 
-First read `<plugin-root>/setup-checklist.md` (checks 1–9 and their remediation text); use that text verbatim on failures.
+First read `<plugin-root>/setup-checklist.md` (checks 1–9 and their remediation text; check 10 calls a `vpn_*` tool and is the doctor's); use that text verbatim on failures.
 
 ## Flow
 
@@ -79,4 +79,4 @@ Print the path written, the mode, and what the user still owes:
 - openvpn3 only: check 4 borderline / skipped → the netcfg note again.
 - Check 9 WARN / FAIL → its fix lines again, and say that until they're applied programs may not resolve private names even with the tunnel up.
 
-End with: "Done. No restart needed — the skill re-reads this file every turn. Run `openvpn-on-demand-doctor` any time to re-check." Add that asking the assistant for something VPN-gated triggers the skill, that the assistant decides per operation, and that a line in the project's `AGENTS.md` / `CLAUDE.md` marking resources VPN-only covers what it can't recognise from the command (a host in a config file, another plugin's calls).
+End with: "Done. No restart needed — the skill re-reads this file every turn. Run `openvpn-on-demand-doctor` any time to re-check; it also tells whether the plugin's MCP server answers in this session." Add that asking the assistant for something VPN-gated triggers the skill, that the assistant decides per operation, and that a line in the project's `AGENTS.md` / `CLAUDE.md` marking resources VPN-only covers what it can't recognise from the command (a host in a config file, another plugin's calls).

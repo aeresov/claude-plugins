@@ -12,6 +12,7 @@ run in transient systemd units (``ovpn2.py``)."""
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
@@ -30,61 +31,94 @@ from . import ovpn2
 
 __version__ = _pkg_version("openvpn-mcp")
 
-try:
-    # Both ship as system packages (python3-dbus, openvpn3-client) reached via
-    # --system-site-packages; no type checker or venv-only environment can see them.
-    import dbus as _dbus  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
-    import openvpn3 as _openvpn3  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
-except ImportError:
-    # Not an error by itself: a host without openvpn3-linux can still have the OpenVPN 2 backend.
-    _dbus = _openvpn3 = None
-dbus: Any = _dbus
-openvpn3: Any = _openvpn3
+
+def _import_openvpn3() -> tuple[Any, Any]:
+    """The openvpn3 backend's two modules, or ``(None, None)`` where they don't import."""
+    try:
+        # Both ship as system packages (python3-dbus, openvpn3-client) reached via
+        # --system-site-packages; no type checker or venv-only environment can see them.
+        import dbus as dbus_module  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
+        import openvpn3 as openvpn3_module  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
+    except ImportError:
+        # Not an error by itself: a host without openvpn3-linux can still have the OpenVPN 2 backend.
+        return None, None
+    return dbus_module, openvpn3_module
+
+
+def _dbus_errors() -> tuple[type[BaseException], ...]:
+    return (dbus.exceptions.DBusException, RuntimeError) if dbus is not None else (RuntimeError,)
+
+
+dbus: Any
+openvpn3: Any
+dbus, openvpn3 = _import_openvpn3()
+
+# openvpn3 failure surface: D-Bus method errors + RuntimeError from manager __ping().
+_DBUS_ERRORS = _dbus_errors()
 
 BACKEND_ENV = "OPENVPN_OD_BACKEND"
+
+_CALL_AGAIN = "then call the tool again: the server looks for a client on every call until it has one, so nothing needs restarting"
+_ENV_IS_FIXED = f"{BACKEND_ENV} is read from the server's environment, so change it there and restart the client"
+
+
+class NoBackend(Exception):
+    """No VPN client this server can drive. The message is what a tool answers with: what is missing and what to do."""
 
 
 def _select_backend() -> str:
     """openvpn3 where its Python modules import, else OpenVPN 2 where the binary is installed. ``OPENVPN_OD_BACKEND``
-    (``openvpn3`` / ``openvpn2``) forces one, for a host that has both."""
+    (``openvpn3`` / ``openvpn2``) forces one, for a host that has both. Raises ``NoBackend`` when neither can be used."""
     wanted = os.environ.get(BACKEND_ENV, "").strip().lower()
     have = {"openvpn3": dbus is not None, "openvpn2": ovpn2.available()}
     if wanted:
         if wanted not in have:
-            sys.exit(f"openvpn-mcp: {BACKEND_ENV}={wanted!r} is not a backend; use 'openvpn3' or 'openvpn2'.")
+            raise NoBackend(f"{BACKEND_ENV}={wanted!r} is not a backend; use 'openvpn3' or 'openvpn2'. {_ENV_IS_FIXED}.")
         if not have[wanted]:
-            sys.exit(f"openvpn-mcp: {BACKEND_ENV}={wanted} was asked for, but that backend isn't installed on this host.")
+            raise NoBackend(
+                f"{BACKEND_ENV}={wanted} was asked for, but that backend isn't installed on this host. Install it, {_CALL_AGAIN}. Or pick the other backend: {_ENV_IS_FIXED}."
+            )
         return wanted
     if have["openvpn3"]:
         return "openvpn3"
     if shutil.which("openvpn3") is not None:
         # openvpn3-linux is on this host but its Python modules don't import here: a broken setup (python3-dbus missing,
         # a venv without system site-packages), not a host that should quietly be driven through OpenVPN 2 instead.
-        sys.exit(
-            "openvpn-mcp: openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported. Install the 'python3-dbus' and 'openvpn3-client' "
-            "system packages; the server's venv must see system site-packages (delete servers/openvpn/.venv to have it rebuilt). "
-            f"To use OpenVPN 2 on this host instead, set {BACKEND_ENV}=openvpn2."
+        raise NoBackend(
+            "openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported. Install the 'python3-dbus' and 'openvpn3-client' "
+            f"system packages, {_CALL_AGAIN}. If both are installed, the server's venv doesn't see system site-packages: delete "
+            f"servers/openvpn/.venv and restart the client to have it rebuilt. To use OpenVPN 2 on this host instead, set {BACKEND_ENV}=openvpn2."
         )
     if have["openvpn2"]:
         return "openvpn2"
-    print(
-        "openvpn-mcp: no VPN backend found. Install either openvpn3-linux ('openvpn3-client' plus 'python3-dbus'; the venv must see "
-        "system site-packages) or OpenVPN 2.6 (the distribution's 'openvpn' package, e.g. `sudo dnf install openvpn` on Amazon Linux 2023).",
-        file=sys.stderr,
+    raise NoBackend(
+        "no VPN backend found. Install either openvpn3-linux ('openvpn3-client' plus 'python3-dbus'; the venv must see system site-packages) "
+        f"or OpenVPN 2.6 (the distribution's 'openvpn' package, e.g. `sudo dnf install openvpn` on Amazon Linux 2023), {_CALL_AGAIN}."
     )
-    sys.exit(1)
 
 
-BACKEND = _select_backend()
+# Set by the first call that finds a backend, then kept: a tunnel is only visible through the backend that started it.
+BACKEND: str | None = None
+
+
+def _backend() -> str:
+    """The backend this process drives; raises ``NoBackend`` while the host has none. Every call looks again until one
+    is found, so a client installed after the server started works without restarting anything."""
+    global BACKEND, dbus, openvpn3, _DBUS_ERRORS
+    if BACKEND is None:
+        if dbus is None:
+            importlib.invalidate_caches()  # a directory listing cached from before the packages were installed
+            dbus, openvpn3 = _import_openvpn3()
+            _DBUS_ERRORS = _dbus_errors()
+        BACKEND = _select_backend()
+    return BACKEND
+
 
 mcp = FastMCP("openvpn")
 
 # Split-DNS baseline: only the VPN's pushed domains go to its DNS servers, so inside systemd-resolved the tunnel doesn't
 # fight Tailscale / mDNS / other VPNs. Programs only benefit if they query systemd-resolved (dnscheck.py). Caller wins on collision.
 _DEFAULT_OVERRIDES: dict[str, Any] = {"dns-scope": "tunnel"}
-
-# openvpn3 failure surface: D-Bus method errors + RuntimeError from manager __ping().
-_DBUS_ERRORS: tuple[type[BaseException], ...] = (dbus.exceptions.DBusException, RuntimeError) if dbus is not None else (RuntimeError,)
 
 # OpenVPN 2 failure surface: the helper refusing a request, sudo or systemd not answering, a tool missing or hanging.
 _OVPN2_ERRORS = (ovpn2.helper.Refused, ovpn2.BackendError, OSError, ValueError, subprocess.TimeoutExpired)
@@ -405,8 +439,13 @@ def _ovpn2_disconnect(profile_name: str) -> VpnDisconnectedOk | VpnNotConnected 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def vpn_status() -> VpnStatusResult:
-    """List active VPN sessions with profile names and statuses, and say which backend (openvpn3 or openvpn2) this host uses."""
-    if BACKEND == "openvpn2":
+    """List active VPN sessions with profile names and statuses, and say which backend (openvpn3 or openvpn2) this host uses.
+    On a host with no usable VPN client this, like every tool here, answers `error` with what to install."""
+    try:
+        backend = _backend()
+    except NoBackend as exc:
+        return VpnError(message=str(exc))
+    if backend == "openvpn2":
         return _ovpn2_status()
     try:
         sessions = _get_session_mgr().FetchAvailableSessions()
@@ -513,7 +552,11 @@ def vpn_connect(
     """Start a VPN session for a BYO profile (openvpn3: an imported config; openvpn2: /etc/openvpn/client/<name>.conf).
     Idempotent — `already_connected` only if the existing session is up; one that isn't is reported as an error, not torn
     down. For provisioned-each-turn profiles use `vpn_connect_ephemeral`."""
-    if BACKEND == "openvpn2":
+    try:
+        backend = _backend()
+    except NoBackend as exc:
+        return VpnError(profile_name=profile_name, message=str(exc))
+    if backend == "openvpn2":
         return _ovpn2_start(profile_name, None, overrides)
     return _start_session(profile_name, overrides)
 
@@ -560,8 +603,12 @@ def vpn_connect_ephemeral(
     if not (session_id := session_id.strip()):
         return VpnError(message="session_id is required (pass the task identifier from the skill).")
     profile_name = _ephemeral_profile_name(session_id)
+    try:
+        backend = _backend()
+    except NoBackend as exc:
+        return VpnError(profile_name=profile_name, message=str(exc))
 
-    if BACKEND == "openvpn2":
+    if backend == "openvpn2":
         # Looked up before the file is read, like openvpn3 below: an existing tunnel answers without needing the file.
         try:
             if (found := _ovpn2_existing(profile_name)) is not None:
@@ -610,7 +657,11 @@ def vpn_disconnect(
     """Disconnect the VPN session for the given profile. No-op if not connected. `session_cleared` in the response reports whether teardown finished in time."""
     if not profile_name:
         return VpnError(message="profile_name is required")
-    if BACKEND == "openvpn2":
+    try:
+        backend = _backend()
+    except NoBackend as exc:
+        return VpnError(profile_name=profile_name, message=str(exc))
+    if backend == "openvpn2":
         return _ovpn2_disconnect(profile_name)
     try:
         matches = _sessions_for(profile_name)
@@ -631,8 +682,15 @@ def vpn_disconnect(
 
 
 def main() -> None:
+    # A host with no usable VPN client still gets a running server. Exiting here left the session with no vpn_* tool and
+    # nothing to say why (stderr only reaches the client's log), and Claude Code doesn't start a server that failed
+    # again for 15 minutes, in new sessions either. Started, each tool answers with the message instead.
+    try:
+        backend = _backend()
+    except NoBackend as exc:
+        backend = f"none ({exc})"
     # AGPL-3.0 §5(d) notice; stdout is reserved for MCP stdio.
-    print(f"openvpn-mcp {__version__} — AGPL-3.0-only — backend: {BACKEND}", file=sys.stderr)
+    print(f"openvpn-mcp {__version__} — AGPL-3.0-only — backend: {backend}", file=sys.stderr)
     mcp.run()
 
 

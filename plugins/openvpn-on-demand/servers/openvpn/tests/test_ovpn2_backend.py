@@ -103,9 +103,9 @@ def test_broken_openvpn3_install_is_an_error_not_a_reason_to_use_openvpn2(server
     monkeypatch.setattr(server, "dbus", None)
     monkeypatch.setattr(ovpn2, "available", lambda: True)
     monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/openvpn3" if name == "openvpn3" else None)
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(server.NoBackend) as excinfo:
         server._select_backend()
-    message = str(excinfo.value.code)
+    message = str(excinfo.value)
     assert "python3-dbus" in message and "system site-packages" in message and f"{server.BACKEND_ENV}=openvpn2" in message
     # Asking for OpenVPN 2 explicitly is still honoured on such a host.
     monkeypatch.setenv(server.BACKEND_ENV, "openvpn2")
@@ -113,30 +113,42 @@ def test_broken_openvpn3_install_is_an_error_not_a_reason_to_use_openvpn2(server
 
 
 @pytest.mark.parametrize(("env", "have_dbus", "have_openvpn2"), [("", False, False), ("openvpn2", True, False), ("openvpn3", False, True), ("wireguard", True, True)])
-def test_backend_selection_exits_when_nothing_usable_matches(server, monkeypatch, env, have_dbus, have_openvpn2):
+def test_backend_selection_refuses_when_nothing_usable_matches(server, monkeypatch, env, have_dbus, have_openvpn2):
+    # Refused, not fatal: the server keeps running and its tools answer with the reason (test_no_backend.py).
     monkeypatch.setenv(server.BACKEND_ENV, env)
     monkeypatch.setattr(server, "dbus", object() if have_dbus else None)
     monkeypatch.setattr(ovpn2, "available", lambda: have_openvpn2)
     monkeypatch.setattr(server.shutil, "which", lambda name: None)
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(server.NoBackend):
         server._select_backend()
-    assert excinfo.value.code not in (0, None)
 
 
-def test_no_backend_message_names_both_installs(server, monkeypatch, capsys):
+def test_no_backend_message_names_both_installs(server, monkeypatch):
     monkeypatch.delenv(server.BACKEND_ENV, raising=False)
     monkeypatch.setattr(server, "dbus", None)
     monkeypatch.setattr(ovpn2, "available", lambda: False)
     monkeypatch.setattr(server.shutil, "which", lambda name: None)
-    with pytest.raises(SystemExit):
+    with pytest.raises(server.NoBackend) as excinfo:
         server._select_backend()
-    err = capsys.readouterr().err
-    assert "openvpn3-client" in err and "dnf install openvpn" in err
+    message = str(excinfo.value)
+    assert "openvpn3-client" in message and "dnf install openvpn" in message
+
+
+@pytest.mark.parametrize(("env", "have_openvpn2"), [("wireguard", True), ("openvpn3", True)])
+def test_a_backend_setting_that_cannot_work_says_where_it_is_read(server, monkeypatch, env, have_openvpn2):
+    # Unlike a missing client, this one does not go away by calling again: the variable belongs to the server's process.
+    monkeypatch.setenv(server.BACKEND_ENV, env)
+    monkeypatch.setattr(server, "dbus", None)
+    monkeypatch.setattr(ovpn2, "available", lambda: have_openvpn2)
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    with pytest.raises(server.NoBackend) as excinfo:
+        server._select_backend()
+    assert "restart the client" in str(excinfo.value)
 
 
 def test_server_imports_and_answers_on_a_host_without_dbus_and_openvpn3():
     # conftest puts fake dbus/openvpn3 modules in place before importing the server, so the module-level path an
-    # Amazon Linux host takes (no dbus at all, backend chosen at import) runs nowhere else. Here it runs for real.
+    # Amazon Linux host takes (no dbus at all, backend chosen by the first call) runs nowhere else. Here it runs for real.
     script = """
 import pathlib, shutil, sys
 sys.modules["dbus"] = None       # `import dbus` raises ImportError, as on a host without python3-dbus
@@ -145,9 +157,9 @@ real_is_file, real_which = pathlib.Path.is_file, shutil.which
 pathlib.Path.is_file = lambda self: str(self) == "/usr/sbin/openvpn" or real_is_file(self)
 shutil.which = lambda name, *a, **kw: {"systemctl": "/usr/bin/systemctl", "openvpn3": None}.get(name, real_which(name, *a, **kw))
 from openvpn_mcp import ovpn2, server
-assert server.BACKEND == "openvpn2" and server.dbus is None, (server.BACKEND, server.dbus)
 ovpn2.sessions = lambda: []
 print(server.vpn_status().model_dump_json())
+assert server.BACKEND == "openvpn2" and server.dbus is None, (server.BACKEND, server.dbus)
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, env={**os.environ, "OPENVPN_OD_BACKEND": ""})
     assert proc.returncode == 0, proc.stderr
