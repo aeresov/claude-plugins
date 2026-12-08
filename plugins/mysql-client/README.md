@@ -116,6 +116,7 @@ Loaded on demand by the assistant as each step requires:
 - **The skill didn't fire when I expected.** Re-phrase the request to include a concrete MySQL trigger phrase (`mysql`, `EXPLAIN`, `SELECT`, schema name). The skill's description prioritises specificity over breadth.
 - **The skill fired on something I wanted handled in plain Bash.** Tell Claude to skip the skill for this turn ("just run the literal command I wrote, don't engage the mysql-client skill").
 - **`mysql_config_editor: command not found`.** You're on a MariaDB-only system (MariaDB ships no equivalent). Use `~/.my.cnf` with `chmod 600` instead.
+- **`mysql: unknown variable 'ssl-mode=…'`.** The `mysql` client is MariaDB's, which has no `--ssl-mode` (Amazon Linux 2023 packages only that client). From 0.5.2 the URL converter writes MariaDB's own options; in an option file of your own use `ssl` / `ssl-verify-server-cert`.
 - **`Access denied for user '...'@'<host>'`.** Wrong host part of the grant. Have someone who can run it execute `SHOW GRANTS FOR '<user>'@'%'` (or whichever pattern was set up).
 
 ## License

@@ -129,6 +129,20 @@ mysql --login-path=prod-reader \
 
 `--ssl-mode=PREFERRED` is the default and is **not** safe across an untrusted network — it negotiates TLS but doesn't verify anything. For RDS/Aurora over the public internet (or even cross-VPC), use at least `VERIFY_CA` with the AWS-published CA bundle.
 
+### MariaDB's client
+
+The table above is MySQL's client. MariaDB's `mysql` / `mariadb` has no `--ssl-mode` and stops on it (`unknown variable 'ssl-mode=REQUIRED'`), whichever server it talks to. Its own options:
+
+| MySQL mode                                 | MariaDB client                   | What it does                                                                   |
+|--------------------------------------------|----------------------------------|--------------------------------------------------------------------------------|
+| `DISABLED`                                 | `--skip-ssl`                     | no TLS                                                                         |
+| `PREFERRED`                                | `--ssl`                          | TLS when the server offers it; otherwise an unencrypted login, with no warning |
+| `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` | `--ssl --ssl-verify-server-cert` | refuses a server without TLS; checks the certificate chain and the host name   |
+
+This client has no "must encrypt, don't verify": `--ssl-verify-server-cert` is the only option that makes it refuse an unencrypted connection, and it always checks chain and host name together. Without `--ssl-ca` it checks against the system CA store: an RDS Proxy passes as is (Amazon-issued certificate), an RDS/Aurora instance endpoint needs the AWS CA bundle. From MariaDB 10.10 `--ssl` is on by default, and from 11.4 `--ssl-verify-server-cert` too.
+
+Either client: `SHOW SESSION STATUS LIKE 'Ssl_version';` shows what was negotiated — an empty value means the connection is not encrypted.
+
 ## Verify the connection
 
 Run this first, before any other work. Surface the answer:
@@ -168,6 +182,7 @@ If you don't have `SELECT` on the schemas you need, **stop and tell the user** �
 ## Common failure modes
 
 - **`Access denied for user 'reader'@'10.0.1.42'`** — wrong host part of the grant. Run `SHOW GRANTS;` (as the user that *does* work) for `'reader'@'%'` etc.
+- **`mysql: unknown variable 'ssl-mode=…'`** — the client is MariaDB's (`mysql --version` says so), which has no `--ssl-mode`. Use its own options: [MariaDB's client](#mariadbs-client).
 - **`SSL connection error: SSL_CTX_set_default_verify_paths failed`** — `--ssl-ca` path is wrong or the CA bundle isn't readable.
 - **`Can't connect to local MySQL server through socket`** — `--host=localhost` picked a socket that doesn't exist. Try `--host=127.0.0.1` or `-S <correct path>`.
 - **`ERROR 2026 (HY000): TLS/SSL error: Server certificate verification failed`** with `VERIFY_IDENTITY` — hostname doesn't match cert. Use `VERIFY_CA` if you're sure of the CA but not the hostname (e.g. behind a tunnel).
