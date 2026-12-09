@@ -9,7 +9,7 @@
 # supplies a Python of its own instead. That venv can't see system packages and doesn't need to: such
 # hosts have no openvpn3-linux, and the OpenVPN 2 backend is standard library only. The version is
 # pinned because uv's default is the newest release, which the lock may not have wheels for yet.
-# The server exits 1 with an actionable stderr message if neither backend is usable.
+# The server starts even where neither backend is usable; its tools then answer with what to install.
 
 set -euo pipefail
 

@@ -1,6 +1,6 @@
 [project]
 name = "openvpn-mcp"
-version = "0.13.0"
+version = "0.14.0"
 description = "MCP server that brings a VPN tunnel up and down: openvpn3-linux over D-Bus via the openvpn3 Python module, or the distribution's OpenVPN 2.6 where openvpn3 is not packaged. Ships as part of the openvpn-on-demand Claude Code and Codex plugin."
 readme = "README.md"
 requires-python = ">=3.10"

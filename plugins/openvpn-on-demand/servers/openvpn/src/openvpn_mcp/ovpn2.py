@@ -31,7 +31,22 @@ class BackendError(Exception):
 
 
 def available() -> bool:
-    return Path(helper.OPENVPN).is_file() and shutil.which("systemctl") is not None
+    """Whether this host has an OpenVPN 2 the backend can drive: the binary, in a version the helper accepts, and systemd.
+    The version counts because the server keeps the first backend it finds: settled on a client that refuses every
+    connect, it would not look for the one the user installs next."""
+    return Path(helper.OPENVPN).is_file() and shutil.which("systemctl") is not None and version_problem() is None
+
+
+def version_problem() -> str | None:
+    """Why the installed OpenVPN 2 can't be driven, in the helper's own words (another version than it supports, or it
+    doesn't run); None when it can, and when there is none to ask."""
+    if not Path(helper.OPENVPN).is_file():
+        return None
+    try:
+        helper.check_openvpn()
+    except (helper.Refused, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    return None
 
 
 def stop_hint(name: str) -> str:
