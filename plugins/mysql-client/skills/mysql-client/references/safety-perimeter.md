@@ -14,20 +14,41 @@ Pass `--safe-updates` (alias `-U`, alias `--i-am-a-dummy`) on every interactive 
 
 - `UPDATE`/`DELETE` is rejected unless the `WHERE` clause uses a key column *or* there's a `LIMIT`.
 - `SELECT` with no `LIMIT` is capped at `sql_select_limit` rows (default `1000`).
-- Joins with the estimated row product over `max_join_size` (default `1000000`) are refused.
+- A `SELECT` the server estimates must read more than `max_join_size` rows (default `1000000`) is refused before it runs, with `ERROR 1104`. Despite the name it needs no join: one large table is enough when the statement must read all of it before it can return anything, for example a `GROUP BY`, an `ORDER BY` no index serves, or a `COUNT(*)` whose `WHERE` no index serves. A `LIMIT` does not rescue those.
 
 Tune in-session when needed; explain why in chat:
 
 ```sql
 SET SESSION sql_select_limit = 10000;     -- larger exploratory pulls
-SET SESSION max_join_size = 100000000;    -- justified join over 100M row product
 ```
+
+`max_join_size` is not a number to bump on sight: see `ERROR 1104` below.
 
 `--safe-updates` is per-session and does not survive reconnect. Connection-pooling proxies (ProxySQL, RDS Proxy) may drop session state — re-set it after every reconnect:
 
 ```sql
 SET SESSION sql_safe_updates = 1;
 ```
+
+### `ERROR 1104`: the SELECT would examine more than MAX_JOIN_SIZE rows
+
+The third guard stopped a scan estimated at over a million rows; nothing ran. The message suggests `SET SQL_BIG_SELECTS=1` — don't use it: it switches the guard off for the rest of the connection (`max_join_size` is then ignored). Instead, in order:
+
+1. **Does the question need the scan?** For a table's size, `table_rows` in `information_schema.tables` is a free estimate ([`schema-introspection.md`](schema-introspection.md)). For a slice, filter on an indexed column or a primary-key range so the estimate falls under the limit.
+2. **`EXPLAIN` the statement.** Plain `EXPLAIN` is exempt from the guard and runs nothing. Its `rows` column is the estimate the guard works from (for a join, roughly the product of the `rows` values); `type: ALL` or `index` means the whole table or index is read ([`explain-reading.md`](explain-reading.md)). Not `EXPLAIN ANALYZE`: it runs the query, and on MySQL the guard does not apply to it.
+3. **If the full scan is what was asked for,** say so in chat with the estimate, then raise the limit in that one invocation, to about twice the estimate rather than a blanket number, with the statement timeout still set:
+
+   ```sql
+   SET SESSION max_execution_time = 30000;   -- MySQL: milliseconds
+   -- On MariaDB, use this instead:
+   -- SET SESSION max_statement_time = 30;   -- seconds
+   SET SESSION max_join_size = 10000000;     -- EXPLAIN estimated 4.3M rows; the question needs them all
+   SELECT <col>, COUNT(*) FROM <db>.<t> GROUP BY <col>;
+   ```
+
+   The setting ends with the invocation. Don't carry it into later queries or a wrapper script.
+
+The row counting above is MySQL 8.0.31 and later. MariaDB and older MySQL compare a different optimizer figure (plan cost or row combinations) that `EXPLAIN`'s `rows` only approximates. If the raised limit is still refused there, double it once more; still no `SQL_BIG_SELECTS`.
 
 ## 3. Probe before you query
 
