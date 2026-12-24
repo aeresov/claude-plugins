@@ -21,7 +21,7 @@ You are running `mysql-client-doctor`: a health check. Write no files, dispatch 
    - 5 connection probe — live (SKIP if 4 failed or skipped)
    - 6 `.gitignore` covers the settings file (SKIP if 2 absent)
 
-   Parse the settings file's YAML frontmatter for checks 3–4. For checks 4–5, follow the checklist exactly: `connection_cmd` is piped through the bundled converter into a unique private `.cnf` file, the probe uses its printed literal path via `mysql --defaults-file=<path>`, and cleanup removes that exact file even if the probe fails. **Never** echo the file's contents — it holds a password.
+   Parse the settings file's YAML frontmatter for checks 3–4. For checks 4–5, follow the checklist exactly: `connection_cmd` is piped through the bundled converter into a unique private `.cnf` file, the probe uses its printed literal path via `mysql --defaults-file=<path>`, and cleanup removes that exact file even if the probe fails. Print the checklist's note under check 5 when the server ignores the read-only session. **Never** echo the file's contents — it holds a password.
 
 3. Print one line per check. When no settings file exists:
    ```

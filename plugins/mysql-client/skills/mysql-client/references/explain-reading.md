@@ -8,6 +8,23 @@ Three forms exist; pick deliberately.
 | `EXPLAIN FORMAT=JSON <stmt>`  | No              | Structured JSON, includes cost estimate | Comparing two plan options; reading nested operations |
 | `EXPLAIN ANALYZE <stmt>`      | **Yes**         | Iterator tree with actual rows and time | When estimates and reality might differ; MySQL 8.0.18+ |
 
+**Lift the 1,000-row cap before you explain.** With `--safe-updates` the server plans a `SELECT` without its own `LIMIT` as if it said `LIMIT 1000`. It may then show `rows: 1000`, or a range scan where the application gets a full table scan. Unless the real query has a `LIMIT`, reset the cap first in the same invocation:
+
+```sql
+SET SESSION sql_select_limit = DEFAULT;
+EXPLAIN SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY\G
+```
+
+`EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them, which plain `EXPLAIN` never does.
+
+**`EXPLAIN` of an `UPDATE`, `DELETE`, `INSERT` or `REPLACE`** fails with `ERROR 1792` in the read-only session the skill opens, although it would change nothing. Explain `SELECT *` with the same tables, `WHERE`, `ORDER BY` and `LIMIT` instead (for `INSERT ... SELECT`, its `SELECT`):
+
+- Keep the `*`. `COUNT(*)` or a single indexed column can be answered from an index alone, which a write can't.
+- **If the `WHERE` holds a subquery, explain it a second time** after `SET SESSION optimizer_switch = 'semijoin=off,materialization=off';`, and report both plans. A write may run the subquery once per row (`DEPENDENT SUBQUERY`) where the `SELECT` runs it once: MySQL before 8.0.21 and MariaDB before 11.1 do, and newer servers still can when the write has a `LIMIT` or `ORDER BY`.
+- The write's own plan needs the user's confirmation, like a write: with it, `SET SESSION TRANSACTION READ WRITE;` goes in front of the `EXPLAIN` in that one invocation. For a statement that is running right now, see [`EXPLAIN FOR CONNECTION`](#prepared-statement-plans-explain-for-connection).
+
+Plain `EXPLAIN` doesn't run the statement, but the server may evaluate a derived table or a stored function in it while planning, and a function can write. In the read-only session the skill opens, such a write is refused (`ERROR 1792`).
+
 `EXPLAIN ANALYZE` is **not** safe on `UPDATE`/`DELETE`/`INSERT` — it executes them. Only run it on `SELECT` (or a `WITH ... SELECT`). The skill's safety perimeter forbids running it on writes regardless.
 
 MariaDB equivalents: `ANALYZE SELECT <stmt>` (since 10.1) and `ANALYZE FORMAT=JSON SELECT <stmt>`. The output is similar but not identical.
@@ -97,7 +114,7 @@ Output is an iterator tree (rooted at the top). Each node shows:
 
 Compare against the planner's `rows` estimate; large discrepancies are stale stats or misestimated selectivity.
 
-**`EXPLAIN ANALYZE` runs the query.** It can be slow. It acquires the same locks the query would. Do not run on a write statement; bound a long-running SELECT on a busy table with a `LIMIT` and the server-appropriate session timeout (`max_execution_time` on MySQL, `max_statement_time` on MariaDB), set in the same connection.
+**`EXPLAIN ANALYZE` runs the query.** It can be slow. It acquires the same locks the query would. Do not run on a write statement; bound a long-running SELECT on a busy table with the server-appropriate session timeout (`max_execution_time` on MySQL, `max_statement_time` on MariaDB), set in the same connection. An added `LIMIT` bounds it too, but can change the plan you came to see. **On MySQL a timeout doesn't make it fail:** it prints the plan with the rows counted so far, exit 0. Pass `--show-warnings`; `Query execution was interrupted` (1317) means the numbers are partial, so raise the timeout or don't use them.
 
 ## Cardinality and statistics
 
@@ -110,8 +127,9 @@ The `Cardinality` column is the optimizer's estimate of distinct values for each
 ## Optimizer trace (debugging "why this plan?")
 
 ```sql
+SET SESSION sql_select_limit = DEFAULT;   -- unless the real query has a LIMIT
 SET SESSION optimizer_trace = 'enabled=on';
-SELECT ...;          -- run the actual query (read-only)
+EXPLAIN SELECT ...;                       -- fills the trace too, without running the query
 SELECT trace FROM information_schema.optimizer_trace\G
 SET SESSION optimizer_trace = 'enabled=off';
 ```
@@ -129,4 +147,4 @@ SELECT CONNECTION_ID();
 EXPLAIN FOR CONNECTION <id>;
 ```
 
-Read-only — `FOR CONNECTION` doesn't run anything; it inspects the plan currently in use by another session. Requires `PROCESS` privilege.
+Read-only — `FOR CONNECTION` doesn't run anything; it inspects the plan currently in use by another session. Requires `PROCESS` privilege. MariaDB has it from 10.9; before that, `SHOW EXPLAIN FOR <id>`.

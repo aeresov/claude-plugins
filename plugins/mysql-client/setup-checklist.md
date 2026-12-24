@@ -38,9 +38,9 @@ Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run
   else cat "$err"; rm -f "$cnf" "$err"; false
   fi
   ```
-- PASS if it exits 0 and prints `cnf=<path>`. (The converter writes a `[client]` INI on success and exits non-zero on anything that isn't a `mysql://` URL.)
+- PASS if it exits 0 and prints `cnf=<path>`. (The converter writes the option file on success. It exits non-zero on anything that isn't a `mysql://` URL, and on a TLS setting in the URL that it can't pass on.)
 - **Never print the `.cnf`'s content** — it holds a password. The stderr it prints on failure is safe to surface.
-- FAIL → show that stderr, then: "`connection_cmd` did not produce a usable `mysql://` URL. Common causes: an expired auth token, a wrong secret path, the secret-store CLI not being logged in, or the command printing something other than a bare URL (a make recipe echo, a status line). Fix the command in `.claude/mysql-client.local.md` (or re-run `mysql-client-setup`)."
+- FAIL → show that stderr, then: "`connection_cmd` did not produce a usable `mysql://` URL. Common causes: an expired auth token, a wrong secret path, the secret-store CLI not being logged in, or the command printing something other than a bare URL (a make recipe echo, a status line). If the message is about TLS, change the URL's TLS parameters the way it says; which way is your decision, since it sets how well the connection is protected. `skills/mysql-client/references/local-settings.md` lists what the URL can carry. Otherwise fix the command in `.claude/mysql-client.local.md` (or re-run `mysql-client-setup`)."
 - Keep the `.cnf` for check 5, and delete it once check 5 is done — or immediately if check 5 is skipped (the command is at the end of check 5).
 
 ### 5. Connection probe (live; only if 4 passed)
@@ -48,10 +48,10 @@ Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run
 - Run:
   ```bash
   mysql --defaults-file=<the cnf= path from check 4> --safe-updates -e \
-    "SELECT @@hostname, @@version, @@version_comment, @@read_only, USER(), CURRENT_USER(), DATABASE(); SHOW GLOBAL VARIABLES LIKE 'super_read_only';"
+    "SELECT @@hostname, @@version, @@version_comment, @@read_only, USER(), CURRENT_USER(), DATABASE(); SHOW VARIABLES WHERE Variable_name IN ('super_read_only', 'transaction_read_only', 'tx_read_only');"
   ```
-- PASS if the first query connects and returns a row. Note `@@hostname`, `@@version`, the server flavor from the version/comment, and the read-only flags for the summary line. `SHOW` returns no rows on MariaDB and other servers without `super_read_only`; report that flag as unavailable, not a failed connection. The probe only reads system variables; subsequent investigation must apply the flavor-specific session timeout described in `skills/mysql-client/references/safety-perimeter.md`.
-- FAIL → show the `mysql` error, then: "Credentials resolved but the connection failed. Common causes: wrong host/port (`… through socket …` in the error means the URL says `localhost` without a port: add the port to reach a server over TCP), `Access denied` (the grant doesn't cover this client host), an SSL mode/CA mismatch, or an auth-plugin mismatch (`caching_sha2_password` against an old client). See `skills/mysql-client/references/connecting.md`."
+- PASS if the first query connects and returns a row. Note `@@hostname`, `@@version`, the server flavor from the version/comment, and for the summary line whether the **server** is read-only: that is `@@read_only` or `super_read_only`, not `transaction_read_only` / `tx_read_only`, which describe only this session. `SHOW` lists only the variables the server has; without a `super_read_only` row (MariaDB) report that flag as unavailable, not a failed connection. If neither `transaction_read_only` nor `tx_read_only` is `ON`, the check still passes; add the line "note: this server ignores the read-only session, so only the skill's rules and the account's grants prevent writes". The probe only reads system variables; subsequent investigation must apply the flavor-specific session timeout described in `skills/mysql-client/references/safety-perimeter.md`.
+- FAIL → show the `mysql` error, then: "Credentials resolved but the connection failed. Common causes: wrong host/port (`… through socket …` in the error means the URL says `localhost` without a port: add the port to reach a server over TCP), `Access denied` (the grant doesn't cover this client host), an SSL mode/CA mismatch, an auth-plugin mismatch (`caching_sha2_password` against an old client), or a server that rejects the read-only session (`ERROR 1235`, or a syntax error although no query ran). See `skills/mysql-client/references/connecting.md`."
 - Afterwards, even if the probe fails or is skipped: `rm -f '<the literal cnf= path from check 4>'`. Do not use `$cnf` in a separate call or remove other chats' files.
 
 ### 6. `.gitignore` covers the settings file (only if 2 passed)

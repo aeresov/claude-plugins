@@ -2,7 +2,7 @@
 
 Drop this at `.claude/mysql-client.local.md` in the project root and add `.claude/*.local.md` to `.gitignore`. `mysql-client-setup` writes the same shape interactively.
 
-One frontmatter field — `connection_cmd` — a shell command whose **stdout is a `mysql://` (or `mariadb://`) URL**. The plugin runs the command, pipes the URL through its bundled converter (`scripts/mysql-url-to-cnf/`), and feeds the resulting `[client]` INI to `mysql --defaults-file`. You never write the INI yourself.
+One frontmatter field — `connection_cmd` — a shell command whose **stdout is a `mysql://` (or `mariadb://`) URL**. The plugin runs the command, pipes the URL through its bundled converter (`scripts/mysql-url-to-cnf/`), and feeds the resulting option file to `mysql --defaults-file`. You never write that file yourself.
 
 The file's markdown body is human notes; only the frontmatter is read by the plugin.
 
@@ -65,7 +65,7 @@ connection_cmd: op read "op://Engineering/db-prod-reader/url"
 ## What the URL needs
 
 ```
-mysql://<user>:<password>@<host>[:<port>]/[<database>][?sslmode=<mode>]
+mysql://<user>:<password>@<host>[:<port>]/[<database>][?sslmode=<mode>[&ssl-ca=<file>]]
 ```
 
 - **scheme** — `mysql://` or `mariadb://`. Anything else is rejected.
@@ -74,11 +74,29 @@ mysql://<user>:<password>@<host>[:<port>]/[<database>][?sslmode=<mode>]
 - **host** — required.
 - **port** — optional; defaults to `3306`. Write it for a `localhost` server reached over TCP (a Docker port mapping, an SSH tunnel, a database proxy), even when it is 3306: with a port the converter adds `protocol=TCP`; without one, `localhost` means the client's default Unix socket, as it does for `mysql` itself.
 - **database** — optional; sets the default schema.
-- **`?sslmode=`** — optional; `disable` / `prefer` / `require` / `verify-ca` / `verify-full`. Written the way the installed `mysql` client spells it: MySQL's `ssl-mode=…`, or MariaDB's `skip-ssl` / `ssl` / `ssl-verify-server-cert`. With MariaDB's client `require` and `verify-ca` both become full certificate verification, because that client cannot insist on TLS any other way — see [`connecting.md`](connecting.md#mariadbs-client). Other query parameters are ignored.
+- **TLS parameters** — optional; the next section. Parameters that have nothing to do with TLS (`charset`, `connection_limit`, …) are ignored.
+
+### TLS in the URL
+
+| Parameter | Value | Effect |
+|---|---|---|
+| `sslmode` | `disable` / `prefer` / `require` / `verify-ca` / `verify-full` | Written the way the installed `mysql` client spells it: MySQL's `ssl-mode=…`, or MariaDB's `skip-ssl` / `ssl` / `ssl-verify-server-cert`. MySQL's own names (`REQUIRED`, `VERIFY_IDENTITY`, …) work too. |
+| `ssl-ca` (or `sslrootcert`), `ssl-capath` | full path on this machine, an `@` in it written `%40` | The CA that `verify-ca` and `verify-full` check against. Without an `sslmode` it asks for `verify-ca`. |
+| `ssl-cert` + `ssl-key` | full paths on this machine | A client certificate; both are needed. Without an `sslmode` they ask for `require`. Prisma calls the CA file `sslcert`: write that one as `ssl-ca`. |
+
+Case, `-` and `_` in a name don't matter: `ssl_mode` and `sslMode` are `sslmode`. The switches other libraries use are understood as well: `ssl`, `useSSL` and `requireSSL` = `true` mean `require` (a few libraries, such as MariaDB's connectors, verify the certificate for these as well; to get that here, write `sslmode=verify-full&ssl-ca=<file>`); `tls=true` means `verify-full`, as in Go's driver, and `tls=skip-verify` means `require`; `ssl_verify_cert`, `verifyServerCertificate` and `verify_ca` = `true` mean `verify-ca`; `ssl_verify_identity` and `verify_identity` = `true` mean `verify-full`. A switch set to `false` asks for nothing: the client's own default applies, as in a URL without any TLS setting. MySQL's client then uses TLS when the server offers it; MariaDB's uses none before 10.10, and from 11.4 insists on TLS with a valid certificate (`ERROR 2026`). To switch TLS off, write `sslmode=disable`; for TLS only when the server offers it, `sslmode=prefer`.
+
+- **Never less than you asked for.** Several settings: the strictest wins. A TLS setting the converter can't pass on (`tls-version`, `sslaccept`, a JSON value for `ssl`, …) stops it with a message that names the setting, instead of a connection without it. Up to 0.5.4 everything except `sslmode` and `ssl-mode` was dropped without a word.
+- **MySQL's client needs a CA to verify.** `verify-ca` and `verify-full` without `ssl-ca` stop with that message. For a publicly trusted certificate name the system's bundle, such as `/etc/ssl/certs/ca-certificates.crt`. MariaDB's client uses the system's store by itself, except for `127.0.0.1` and `::1`: there it needs `ssl-ca` too, because from 11.4 it skips the check without one.
+- **`require` encrypts without verifying,** also beside an `ssl-ca`. MariaDB's client can't insist on TLS that way, so there `require` and `verify-ca` both become full verification — see [`connecting.md`](connecting.md#mariadbs-client).
+
+If the URL comes from a place you can't edit, append to it: `connection_cmd: echo "$(vault read -field=url secret/db/reader)&ssl-ca=/etc/ssl/certs/ca-certificates.crt"` (`?` instead of `&` when the URL has no parameters yet). That only adds: a parameter the converter refuses has to be replaced where the URL is stored.
 
 ## How the URL becomes a connection
 
-The bundled converter (`scripts/mysql-url-to-cnf/`) parses the URL into a `[client]` option-file block: it splits the userinfo on the **last** `@` (so a raw `@`, `:`, or `/` in the password survives), percent-decodes `user` / `password` / `database`, rejects control characters (including encoded newlines and NUL), and double-quotes each decoded value so a `#`, backslash, or space in the password can't corrupt the INI. A broken `connection_cmd` — empty output, make's recipe echo, anything that isn't a URL — makes the converter exit non-zero, so the failure surfaces instead of producing a garbage config.
+The bundled converter (`scripts/mysql-url-to-cnf/`) parses the URL into a `[client]` option-file group: it splits the userinfo on the **last** `@` (so a raw `@`, `:`, or `/` in the password survives, but an `@` after the `?` must be written `%40`), percent-decodes `user` / `password` / `database`, rejects control characters (including encoded newlines and NUL), and double-quotes each decoded value so a `#`, backslash, or space in the password can't corrupt the file. A broken `connection_cmd` — empty output, make's recipe echo, anything that isn't a URL — makes the converter exit non-zero, so the failure surfaces instead of producing a garbage config.
+
+It also writes a `[mysql]` group with `init-command="SET SESSION TRANSACTION READ ONLY"`, so the server refuses writes from every session that uses the file (`ERROR 1792`). Only the `mysql` CLI reads that group. What it covers, and what to do with a server that rejects it: [`safety-perimeter.md`](safety-perimeter.md), "The read-only session".
 
 MySQL's and MariaDB's clients spell the TLS setting differently, and each stops on the other's spelling. So the converter runs `mysql --version` to learn which client will read the file and writes that client's options; with no `mysql` on `PATH` it writes MySQL's.
 

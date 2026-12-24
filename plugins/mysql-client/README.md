@@ -34,13 +34,13 @@ Claude registers the named subagent described below. Codex reads the same proced
   - **MySQL** — a login-path: `mysql_config_editor set --login-path=<name> --host=<h> --user=<u> --password` (prompts).
   - **MySQL or MariaDB** — a `~/.my.cnf` with a `[client]` section (chmod 600).
   - **Any** — a `--defaults-file=<path>` your script produces from a secret store.
-- For RDS / Aurora / any TLS-required server, the appropriate CA bundle for `--ssl-mode=VERIFY_IDENTITY`.
+- For RDS / Aurora / any TLS-required server, the appropriate CA bundle for `--ssl-mode=VERIFY_IDENTITY` (in a connection URL: `?sslmode=verify-full&ssl-ca=<file>`).
 
 See [`skills/mysql-client/references/connecting.md`](skills/mysql-client/references/connecting.md) for the full credential-source guide.
 
 ## Connection discovery (optional)
 
-`/mysql-client:setup` configures this interactively — it asks where the project's connection URL comes from, writes `.claude/mysql-client.local.md`, and updates `.gitignore`. Or drop the file in by hand: a `connection_cmd` frontmatter field whose stdout is a `mysql://` (or `mariadb://`) URL — a build target, a vault read, AWS Secrets Manager, SOPS, 1Password. The plugin runs the command, converts the URL to a `[client]` INI with its bundled converter, writes it to a mode-600 file at a unique temporary path in a private directory (`$XDG_RUNTIME_DIR/mysql-client/`, or `~/.cache/mysql-client/` where that isn't set), runs `mysql --defaults-file=<that file>`, and deletes it after the turn. The URL — password and all — never enters the conversation transcript.
+`/mysql-client:setup` configures this interactively — it asks where the project's connection URL comes from, writes `.claude/mysql-client.local.md`, and updates `.gitignore`. Or drop the file in by hand: a `connection_cmd` frontmatter field whose stdout is a `mysql://` (or `mariadb://`) URL — a build target, a vault read, AWS Secrets Manager, SOPS, 1Password. The plugin runs the command, converts the URL to an option file with its bundled converter, writes it to a mode-600 file at a unique temporary path in a private directory (`$XDG_RUNTIME_DIR/mysql-client/`, or `~/.cache/mysql-client/` where that isn't set), runs `mysql --defaults-file=<that file>`, and deletes it after the turn. The URL — password and all — never enters the conversation transcript.
 
 Minimum file:
 
@@ -51,6 +51,8 @@ connection_cmd: make infra-mysql-url ENV=dev
 ~~~
 
 Add `.claude/*.local.md` to `.gitignore`.
+
+TLS settings travel in the URL (`sslmode`, `ssl-ca`, `ssl-cert`, `ssl-key`, and the switches common database libraries use). One the converter can't pass on stops the connection instead of being dropped.
 
 URL format, `connection_cmd` examples, and how the converter works: [`skills/mysql-client/references/local-settings.md`](skills/mysql-client/references/local-settings.md).
 
@@ -86,7 +88,7 @@ If the request crosses an "out" line, the skill names what it can't do and hands
 
 For investigations that need many `mysql` calls — schema mapping across tables, slow-query root-causing, replication-lag triage, performance_schema digest analysis — the skill dispatches a read-only subagent that does the work in an isolated context and returns a focused writeup.
 
-The subagent has no file-editing tools (only `Bash`, `Read`, `Grep`, `Glob`), and its instructions refuse writes. That refusal is instruction-level, not enforced by Claude Code: with `Bash` it *could* run a write statement or touch files. Real protection comes from the database side — **connect with a read-only database user** (a `SELECT`-only grant, plus `PROCESS` / `performance_schema` reads if you want perf triage), which the server enforces whatever the client sends. Don't pre-approve `Bash(mysql *)` on the assumption that the subagent can't write.
+The subagent has no file-editing tools (only `Bash`, `Read`, `Grep`, `Glob`), and its instructions refuse writes. That refusal is instruction-level, not enforced by Claude Code: with `Bash` it *could* run a write statement or touch files. From 0.6.0 every session is also opened read-only, so the server rejects data and schema changes, but a client can switch that off again. Real protection comes from the account — **connect with a read-only database user** (a `SELECT`-only grant, plus `PROCESS` / `performance_schema` reads if you want perf triage), which the server enforces whatever the client sends. Don't pre-approve `Bash(mysql *)` on the assumption that the subagent can't write.
 
 See the shared [investigation procedure](skills/mysql-client/references/investigation.md) and the [Claude agent wrapper](agents/mysql-investigator.md).
 
@@ -106,8 +108,9 @@ Loaded on demand by the assistant as each step requires:
 
 - The skill **refuses to put passwords on the command line.** `-p<password>` leaks via `ps`; the plugin uses login-paths, `~/.my.cnf`, or `--defaults-file` exclusively.
 - The skill **runs a "where am I" probe before any query** and surfaces the answer (`@@hostname`, `@@read_only`, `USER()`, …) so you can spot a misrouted connection before it does damage.
+- The skill **opens every session read-only** (`SET SESSION TRANSACTION READ ONLY`, from 0.6.0), so the server itself rejects data and schema changes, including ones hidden in a function or procedure. It does not cover `KILL`, `SET GLOBAL`, `FLUSH`, `RESET`, replication commands or `SELECT … INTO OUTFILE`, and a few MySQL-compatible services ignore it (Vitess, PlanetScale); the probe reports that. One warning: MySQL 8.0 and later have a bug that crashes the server when `SET DEFAULT ROLE` or `ALTER USER … DEFAULT ROLE` runs in a read-only session. The skill never sends these unless you confirm them, and then it switches the session back first; don't paste them into a session it opened.
 - The skill **sets `--safe-updates` / `sql_safe_updates` on every session.** Even if you somehow bypassed the read-only stance, accidental WHERE-less `UPDATE`/`DELETE` is server-rejected.
-- The subagent has no `Edit`, `Write` or `Agent` tools, but it does have `Bash`, so its refusal to write is instruction-level. Use a read-only database user for real enforcement.
+- The subagent has no `Edit`, `Write` or `Agent` tools, but it does have `Bash`, so its refusal to write is instruction-level, and so is leaving the read-only session on. Use a read-only database user for real enforcement.
 - When `.claude/mysql-client.local.md` is in play, `connection_cmd`'s output (a URL) is piped through the bundled converter into a mode-600 file at a unique temporary path in a private per-user directory, and **never enters the conversation transcript**. The file is deleted at the end of every turn; an interrupted turn can leave its file behind; remove only that retained path, taking care not to delete credentials used by another chat.
 
 ## Troubleshooting
@@ -118,6 +121,11 @@ Loaded on demand by the assistant as each step requires:
 - **`mysql_config_editor: command not found`.** You're on a MariaDB-only system (MariaDB ships no equivalent). Use `~/.my.cnf` with `chmod 600` instead.
 - **`localhost:<port>` reaches the wrong server, or `Can't connect … through socket`.** `mysql` takes `localhost` to mean the local Unix socket and ignores the port. From 0.5.4 a `connection_cmd` URL with `localhost` and a port connects over TCP; on a command line of your own use `127.0.0.1` or `--protocol=TCP`.
 - **`mysql: unknown variable 'ssl-mode=…'`.** The `mysql` client is MariaDB's, which has no `--ssl-mode` (Amazon Linux 2023 packages only that client). From 0.5.2 the URL converter writes MariaDB's own options; in an option file of your own use `ssl` / `ssl-verify-server-cert`.
+- **`ERROR 1792 … Cannot execute statement in a READ ONLY transaction`.** From 0.6.0 every session is read-only, and the statement writes, or is an `EXPLAIN` of one that does. That is intended. If you want the assistant to run it anyway, confirm that one statement and it lifts the restriction for that call only.
+- **The connection fails with `ERROR 1235 … READ ONLY`, or with an SQL error before any query ran.** The server or a proxy doesn't accept the read-only session (TiDB doesn't). Tell the assistant to go on without it; from then on only its instructions and your account's grants prevent writes.
+- **`mysql-url-to-cnf: the URL's '…' is a TLS setting this converter cannot pass on`, or `… without a CA file`.** From 0.6.0 TLS settings in the URL are no longer dropped silently. The accepted ones are in [`local-settings.md`](skills/mysql-client/references/local-settings.md#tls-in-the-url).
+- **A `connection_cmd` URL that used to work fails with `ERROR 2026`.** The same change: its `ssl=true` or `ssl-ca=…` now counts. The CA file must exist on this machine, the server must offer TLS, and MariaDB's client also verifies the certificate, so a private CA needs `ssl-ca=<file>`. For a server without TLS write `sslmode=disable`.
+- **A list stops at exactly 1,000 rows.** `--safe-updates` cuts results there without a warning. The assistant should say so; ask it for the count, or for the complete list.
 - **`ERROR 1104 … more than MAX_JOIN_SIZE rows`.** `--safe-updates` refused a `SELECT` the server estimates must read over a million rows; one large table is enough, no join needed. Nothing ran. Don't switch the guard off with `SET SQL_BIG_SELECTS=1`: narrow the query or raise `max_join_size` for that one call, as the ERROR 1104 steps in [`skills/mysql-client/references/safety-perimeter.md`](skills/mysql-client/references/safety-perimeter.md) describe.
 - **`Access denied for user '...'@'<host>'`.** Wrong host part of the grant. Have someone who can run it execute `SHOW GRANTS FOR '<user>'@'%'` (or whichever pattern was set up).
 
