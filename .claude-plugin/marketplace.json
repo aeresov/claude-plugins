@@ -11,7 +11,7 @@
       "name": "openvpn-on-demand",
       "source": "./plugins/openvpn-on-demand",
       "description": "Bring up an OpenVPN tunnel on demand before commands against private network resources, and tear it down at task end.",
-      "version": "0.14.0",
+      "version": "0.14.1",
       "license": "AGPL-3.0-only",
       "homepage": "https://github.com/aeresov/claude-plugins/tree/main/plugins/openvpn-on-demand",
       "repository": "https://github.com/aeresov/claude-plugins"
@@ -20,7 +20,7 @@
       "name": "mysql-client",
       "source": "./plugins/mysql-client",
       "description": "Drive the mysql CLI safely against MySQL or MariaDB databases — read-only-first, with a workflow for multi-step investigations.",
-      "version": "0.5.3",
+      "version": "0.5.4",
       "license": "AGPL-3.0-only",
       "homepage": "https://github.com/aeresov/claude-plugins/tree/main/plugins/mysql-client",
       "repository": "https://github.com/aeresov/claude-plugins"
@@ -29,7 +29,7 @@
       "name": "pytest-httpchain",
       "source": "./plugins/pytest-httpchain",
       "description": "Author, validate, and maintain pytest-httpchain JSON HTTP-API test scenarios, with static validation and setup and doctor workflows.",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "license": "AGPL-3.0-only",
       "homepage": "https://github.com/aeresov/claude-plugins/tree/main/plugins/pytest-httpchain",
       "repository": "https://github.com/aeresov/claude-plugins"
@@ -38,7 +38,7 @@
       "name": "gitlab-client",
       "source": "./plugins/gitlab-client",
       "description": "Drive a self-managed GitLab 15.x — browse repos, read and open merge requests, debug CI pipelines and job logs — through a bundled REST client with an allow-listed write policy.",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "license": "AGPL-3.0-only",
       "homepage": "https://github.com/aeresov/claude-plugins/tree/main/plugins/gitlab-client",
       "repository": "https://github.com/aeresov/claude-plugins"

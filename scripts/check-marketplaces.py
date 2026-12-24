@@ -31,6 +31,21 @@ def entries(catalog: dict) -> dict:
     return result
 
 
+# The only rules that may end in a wildcard: none of these programs runs code or writes files through its arguments.
+OPEN_GRANT = re.compile(r"""Bash\((?:test -[dfnx]|grep|git remote get-url|python3 "\$\{CLAUDE_PLUGIN_ROOT\}/[\w./-]+") \*\)""")
+
+
+def check_grants(wrapper: Path) -> None:
+    """A command's allowed-tools skip the permission prompt, so none may let an arbitrary command through.
+
+    The value is not parsed: Claude Code takes several list syntaxes, and one read wrongly here would pass."""
+    grants = re.split(r"^[\"']?allowed-tools", wrapper.read_text().split("---", 2)[1], maxsplit=1, flags=re.M)
+    if len(grants) < 2:
+        raise ValueError(f"{wrapper}: no allowed-tools key in the frontmatter")
+    if broad := re.search(r".*\*.*|.*\bBash\b(?!\([^)]).*", OPEN_GRANT.sub("", grants[1])):
+        raise ValueError(f"{wrapper}: allowed-tools rule is too broad, name the exact command: {broad[0].strip()}")
+
+
 def check(root: Path) -> None:
     claude = entries(load(root / ".claude-plugin/marketplace.json"))
     codex = entries(load(root / ".agents/plugins/marketplace.json"))
@@ -76,9 +91,10 @@ def check(root: Path) -> None:
                     if not target.is_relative_to(plugin) or not target.exists():
                         raise ValueError(f"{skill}: missing or escaping reference: {link}")
         for verb in ("setup", "doctor"):
-            wrapper = (plugin / "commands" / f"{verb}.md").read_text()
-            if f"/skills/{name}-{verb}/SKILL.md" not in wrapper:
+            wrapper = plugin / "commands" / f"{verb}.md"
+            if f"/skills/{name}-{verb}/SKILL.md" not in wrapper.read_text():
                 raise ValueError(f"{name}: {verb} must wrap the shared skill")
+            check_grants(wrapper)
         portable_mcp_path = plugin / "mcp.json"
         legacy_mcp_path = plugin / ".mcp.json"
         if portable_mcp_path.exists() != legacy_mcp_path.exists():

@@ -72,7 +72,7 @@ mysql://<user>:<password>@<host>[:<port>]/[<database>][?sslmode=<mode>]
 - **user** — required.
 - **password** — optional; omit the `:<password>` for a passwordless user.
 - **host** — required.
-- **port** — optional; defaults to `3306`.
+- **port** — optional; defaults to `3306`. Write it for a `localhost` server reached over TCP (a Docker port mapping, an SSH tunnel, a database proxy), even when it is 3306: with a port the converter adds `protocol=TCP`; without one, `localhost` means the client's default Unix socket, as it does for `mysql` itself.
 - **database** — optional; sets the default schema.
 - **`?sslmode=`** — optional; `disable` / `prefer` / `require` / `verify-ca` / `verify-full`. Written the way the installed `mysql` client spells it: MySQL's `ssl-mode=…`, or MariaDB's `skip-ssl` / `ssl` / `ssl-verify-server-cert`. With MariaDB's client `require` and `verify-ca` both become full certificate verification, because that client cannot insist on TLS any other way — see [`connecting.md`](connecting.md#mariadbs-client). Other query parameters are ignored.
 

@@ -1,4 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import json
+
+import pytest
+
+from gitlab_client.errors import GlError
+from gitlab_client.http import Client, Response
 from gitlab_client.log import (
     clean_line,
     fetch_trace,
@@ -84,7 +90,7 @@ def test_fetch_trace_caches_terminal_jobs(client, opener, tmp_path):
     cache = tmp_path / "c"
     opener.add(200, JOB).add(200, b"line1\nline2\n")
     job, path, size = fetch_trace(client, 42, 5, cache)
-    assert job == JOB and path == cache / "job-5.log" and size == 12 and path.read_bytes() == b"line1\nline2\n"
+    assert job == JOB and path == cache / "job-5.final.log" and size == 12 and path.read_bytes() == b"line1\nline2\n"
     assert opener.requests[0].full_url.endswith("/projects/42/jobs/5")
     assert opener.requests[1].full_url.endswith("/projects/42/jobs/5/trace")
     assert opener.requests[1].get_header("Accept") is None
@@ -98,6 +104,74 @@ def test_fetch_trace_caches_terminal_jobs(client, opener, tmp_path):
 
     opener.add(200, dict(JOB, status="running")).add(200, b"partial\n")
     assert fetch_trace(client, 42, 5, cache)[2] == 8
+
+
+def test_trace_read_while_running_is_not_served_once_the_job_failed(client, opener, tmp_path):
+    cache = tmp_path / "c"
+    opener.add(200, dict(JOB, status="running")).add(200, b"line1\n")
+    fetch_trace(client, 42, 5, cache)
+
+    opener.add(200, JOB).add(200, b"line1\nfatal: boom\n")
+    _, path, size = fetch_trace(client, 42, 5, cache)
+    assert path.read_bytes() == b"line1\nfatal: boom\n" and size == 18
+
+
+def test_skipped_job_that_ran_later_is_downloaded_again(client, opener, tmp_path):
+    # Retrying an earlier job makes GitLab run a skipped one under the id it already has.
+    opener.add(200, dict(JOB, status="skipped")).add(200, b"")
+    fetch_trace(client, 42, 5, tmp_path)
+
+    opener.add(200, JOB).add(200, b"fatal: boom\n")
+    assert fetch_trace(client, 42, 5, tmp_path)[2] == 12
+
+
+def test_trace_cached_by_0_3_0_is_not_trusted(client, opener, tmp_path):
+    # Up to 0.3.0 a running job's trace went into the same job-<id>.log a finished job was served from.
+    (tmp_path / "job-5.log").write_bytes(b"line1\n")
+    opener.add(200, JOB).add(200, b"line1\nfatal: boom\n")
+    assert fetch_trace(client, 42, 5, tmp_path)[2] == 18
+
+
+def test_failed_download_is_not_cached_as_the_log(client, opener, tmp_path):
+    opener.add(200, JOB).add(500, b"oops")
+    with pytest.raises(GlError):
+        fetch_trace(client, 42, 5, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+    opener.add(200, JOB).add(200, b"line1\nfatal: boom\n")
+    assert fetch_trace(client, 42, 5, tmp_path)[2] == 18
+
+
+def test_download_that_was_cut_off_is_an_error_and_not_cached(client, opener, tmp_path):
+    opener.add(200, JOB).add(200, b"line1\n", {"Content-Length": "18"})
+    with pytest.raises(GlError, match="cut off after 6 of 18 bytes"):
+        fetch_trace(client, 42, 5, tmp_path)
+
+    opener.add(200, JOB).add(200, b"line1\nfatal: boom\n", {"Content-Length": "18"})
+    assert fetch_trace(client, 42, 5, tmp_path)[2] == 18
+
+
+def test_two_readers_of_one_job_each_get_the_whole_log(tmp_path):
+    # `gl log 5 --sections` and `gl log 5 --grep x` side by side, the second starting while the first still downloads.
+    class Overlapping(Client):
+        second = None
+
+        def request(self, method, path, **kwargs):
+            if not path.endswith("/trace"):
+                return Response(200, {}, json.dumps(JOB).encode())
+            out = kwargs["stream_to"]
+            out.write(b"line1\n")
+            out.flush()
+            if self.second is None:
+                self.second = ()
+                self.second = fetch_trace(self, 42, 5, tmp_path)
+            out.write(b"fatal: boom\n")
+            return Response(200, {"content-length": "18"}, b"", bytes_written=18)
+
+    client = Overlapping("https://gitlab.example.com", "tok")
+    assert fetch_trace(client, 42, 5, tmp_path) == client.second == (JOB, tmp_path / "job-5.final.log", 18)
+    assert [p.name for p in tmp_path.iterdir()] == ["job-5.final.log"]
+    assert (tmp_path / "job-5.final.log").read_bytes() == b"line1\nfatal: boom\n"
 
 
 def test_unwritable_cache_dir_is_a_clean_error(run_gl, opener, tmp_path):

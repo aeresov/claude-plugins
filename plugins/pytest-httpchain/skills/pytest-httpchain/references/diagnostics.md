@@ -1,7 +1,7 @@
 # `HTTPCHAINxxx` diagnostics: meaning, severity, fix
 
 Loaded on demand from `SKILL.md`. Every finding of `validate` (and of pytest collection,
-which runs the same checks) carries one of these codes. As of pytest-httpchain 0.21.1;
+which runs the same checks) carries one of these codes. As of pytest-httpchain 0.23.0;
 codes are append-only, so an older package simply lacks the later ones (`041`–`046` came
 with 0.19).
 
@@ -32,7 +32,7 @@ with 0.19).
 | `HTTPCHAIN016` | error | A fixture referenced in a scenario-level template (`substitutions`, `auth`, `ssl`, `client`) | Move the use into a stage, or read the value with `env()` |
 | `HTTPCHAIN017` | error | A scenario-level template references a name the scenario `substitutions` do not define (a save, for instance), or a scenario substitution step reads a name only the same or a later step defines (steps resolve strictly in order) | Define it in the scenario `substitutions`, in a step before any step that reads it (split a step that reads its own names), or move the use into a stage (a saved token goes in the request's `auth`) |
 | `HTTPCHAIN018` | warning | A verify expression is not a `{{ }}` template | Wrap it: `"{{ total > 0 }}"` |
-| `HTTPCHAIN019` | error | Invalid pytest marker expression in `marks` | Write it as pytest would: `"skip(reason='...')"` |
+| `HTTPCHAIN019` | error | Invalid pytest marker expression in `marks`; from 0.22, at collection only (`validate` passes it), also a mark pytest refuses: one not registered under strict markers, or `parameterize` | Write it as pytest would: `"skip(reason='...')"`; register an unregistered mark in the project's `markers` ini option, or correct the name |
 | `HTTPCHAIN020` | warning | `--deep`: a referenced file does not exist (`ssl`, a `binary` body, an uploaded file, a body schema file or a file its `$ref` names) | Fix the path (relative to the scenario file) or create the file |
 | `HTTPCHAIN021` | warning | `--deep`: a body schema cannot be used — not JSON, a pointer to nothing, an invalid schema, a `$ref` that does not resolve | Fix the schema or its pointer |
 | `HTTPCHAIN022` | warning | `--deep`: a user function cannot be imported | Fix `module:func`, or add its directory with `--syspath` |

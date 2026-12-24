@@ -21,7 +21,8 @@ UV_STUB = """\
 #!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$UV_LOG"
 if [ "$1" = venv ]; then
-  mkdir -p .venv
+  mkdir .venv || exit 2  # like uv, which refuses to build over an existing venv
+  sleep "${STUB_VENV_SECONDS:-0}"
   case " $* " in
     *" --system-site-packages "*) printf 'home = /usr/bin\\nversion_info = %s\\ninclude-system-site-packages = true\\n' "${STUB_PYTHON_VERSION%+}" > .venv/pyvenv.cfg ;;
     *) printf '%s' "$MANAGED_CFG" > .venv/pyvenv.cfg ;;
@@ -59,6 +60,10 @@ class Project:
         return f"home = /usr/bin\nversion_info = {version or self.system_version}\ninclude-system-site-packages = true\n"
 
     def launch(self, *args: str) -> list[str]:
+        return self.launch_together(1, *args)
+
+    def launch_together(self, count: int, *args: str, **extra_env: str) -> list[str]:
+        """Run `count` launchers at once; every one must exit 0. Returns the `uv` calls they made between them."""
         log = self.root / "uv.log"
         log.unlink(missing_ok=True)
         env = {
@@ -68,10 +73,14 @@ class Project:
             "MANAGED_CFG": MANAGED_CFG,
             "STUB_PYTHON_VERSION": self.system_version,
             "OPENVPN_OD_SYSTEM_PYTHON": str(self.python),
+            **extra_env,
         }
         # Started from elsewhere on purpose: the launcher must find its own project directory.
-        proc = subprocess.run(["bash", str(self.root / "scripts" / "launch.sh"), *args], cwd="/", env=env, capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, proc.stderr
+        command = ["bash", str(self.root / "scripts" / "launch.sh"), *args]
+        procs = [subprocess.Popen(command, cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(count)]
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=30)
+            assert proc.returncode == 0, stderr
         return log.read_text().splitlines()
 
     @property
@@ -96,6 +105,30 @@ def test_matching_venv_is_kept(project):
     (project.venv / "keep-me").write_text("x")
     assert project.launch() == ["sync --quiet", "run --quiet openvpn-mcp"]
     assert (project.venv / "keep-me").exists()
+
+
+def test_sessions_that_start_together_build_the_venv_once(project):
+    # Two sessions opened right after an install: the second deleted the venv the first was still building, or uv refused
+    # to build over it. Either way a server failed to start, and Claude Code doesn't try it again for 15 minutes.
+    calls = project.launch_together(3, STUB_VENV_SECONDS="0.5")
+    assert calls.count(project.venv_call) == 1
+    assert calls.count("run --quiet openvpn-mcp") == 3
+
+
+def test_a_lock_that_cannot_be_had_does_not_stop_the_server(project):
+    # No `flock` on the host, a wait that timed out, a filesystem without locks: all of them exit non-zero.
+    stub = project.root / "bin" / "flock"
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    assert project.launch() == [project.venv_call, "sync --quiet", "run --quiet openvpn-mcp"]
+
+
+def test_a_running_server_does_not_hold_up_the_next_start(project):
+    # The lock is released before the server starts: that process lives as long as its session.
+    project.launch()
+    stub = project.root / "bin" / "uv"
+    stub.write_text(stub.read_text() + '[ "$1" = run ] && ls -l /proc/$$/fd >> "$UV_LOG"\nexit 0\n')
+    assert not [line for line in project.launch() if line.endswith(f" {project.root}")]
 
 
 def test_venv_from_the_other_layout_is_replaced(project):

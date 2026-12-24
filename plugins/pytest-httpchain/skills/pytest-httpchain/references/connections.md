@@ -164,3 +164,5 @@ holding JSON values or bytes. `pytest_httpchain.ProtocolAdapter` is the matching
 
 Connection stages write no HAR entries. A failing one gets a *Connection Exchange*
 report section; the `httpchain_redact_message_keys` ini option hides listed keys' values in it.
+From 0.23 the same option covers the HTTP bodies in a failing stage's report, any key ending in a
+word for a secret is hidden without being listed, and `!name` in the list shows one again.

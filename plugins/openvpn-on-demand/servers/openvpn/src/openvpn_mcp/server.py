@@ -659,7 +659,8 @@ def vpn_connect_ephemeral(
 def vpn_disconnect(
     profile_name: Annotated[str, Field(description="Config name whose session should be torn down.")],
 ) -> VpnDisconnectResult:
-    """Disconnect the VPN session for the given profile. No-op if not connected. `session_cleared` in the response reports whether teardown finished in time."""
+    """Disconnect the VPN session for the given profile. No-op if not connected. `session_cleared` in the response reports whether teardown finished in time.
+    Closes the tunnel whoever opened it: for a BYO profile, call it only if one of your own connects returned `connected`, or the user asks."""
     if not profile_name:
         return VpnError(message="profile_name is required")
     try:

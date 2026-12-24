@@ -4,13 +4,7 @@ allowed-tools:
   - Bash(test -f *)
   - Bash(test -d *)
   - Bash(test -x *)
-  - Bash(poetry env info --executable)
-  - Bash(poetry config virtualenvs.create)
-  - Bash(poetry env info --no-ansi)
-  - Bash(python* -B -c "from importlib.metadata import version; print(version('pytest-httpchain'))")
-  - Bash(*/bin/python* -B -c "from importlib.metadata import version; print(version('pytest-httpchain'))")
-  - Bash(python* -B -m pytest_httpchain.cli validate *)
-  - Bash(*/bin/python* -B -m pytest_httpchain.cli validate *)
+  - Bash(poetry config virtualenvs.create --no-plugins)
   - Read
   - Glob
 ---

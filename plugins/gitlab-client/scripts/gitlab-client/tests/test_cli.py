@@ -65,6 +65,13 @@ def test_api_refuses_sudo_parameter(run_gl, opener):
     assert code == 3 and "sudo" in err and opener.requests == []
 
 
+@pytest.mark.parametrize("argv", [("/user", "[sudo]=alice"), ("/user?[sudo]=alice",), ("/user?]]sudo=alice",), ("/user?%5Bsudo=alice",), ("/user?sudo[x]=alice",)])
+def test_api_refuses_sudo_in_brackets(run_gl, opener, argv):
+    # Rack drops brackets around a parameter's name, so GitLab reads each of these as `sudo`.
+    code, _, err = run_gl("api", "GET", *argv)
+    assert code == 3 and "sudo" in err and opener.requests == []
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -76,6 +83,25 @@ def test_api_refuses_sudo_parameter(run_gl, opener):
         ("PUT", "/projects/1/merge_requests/2", "description=LGTM\n/approve"),
         ("POST", "/projects/1/merge_requests", "--json", '{"title": "t", "description": "x\\n/merge"}'),  # JSON-escaped newline
         ("POST", "/projects/1/merge_requests/2/notes?body=/approve"),  # Grape merges the PATH query into params
+        # GitLab deletes every \\r before it looks for commands, and takes any whitespace after one.
+        ("POST", "/projects/1/merge_requests/2/notes", "body=LGTM\r\n/approve\r\nthanks"),
+        ("POST", "/projects/1/merge_requests/2/notes", "body=LGTM\r\n/merge\r\n"),
+        ("PUT", "/projects/1/merge_requests/2", "--json", '{"description": "/approve\\r\\nx"}'),
+        (
+            "POST",
+            "/projects/1/merge_requests/2/notes?body=/approve%0D%0Ax",
+        ),
+        ("POST", "/projects/1/merge_requests/2/notes", "body=/appr\rove"),
+        ("POST", "/projects/1/merge_requests/2/notes", "body=\r/approve"),
+        ("POST", "/projects/1/merge_requests/2/notes", "body=/approve\f\nx"),
+        ("POST", "/projects/1/merge_requests/2/notes", "body=/approve\v\nx"),
+        # GitLab stores `/shrug X` as `X <shrug>`, and the next update of the MR reads the stored text again.
+        ("PUT", "/projects/1/merge_requests/2", "description=LGTM\n/shrug /approve"),
+        ("PUT", "/projects/1/merge_requests/2", "description=/tableflip /rebase"),
+        ("PUT", "/projects/1/merge_requests/2", "description=/SHRUG /tableflip  /Unapprove now"),
+        # Rack drops brackets around a parameter's name.
+        ("POST", "/projects/1/merge_requests/2/notes?[merge_request_diff_head_sha]=abc123", "body=done"),
+        ("POST", "/projects/1/merge_requests/2/notes?%5Bmerge_request_diff_head_sha=abc123", "body=done"),
     ],
 )
 def test_api_refuses_merge_and_approve_quick_actions(run_gl, opener, argv):
@@ -85,10 +111,12 @@ def test_api_refuses_merge_and_approve_quick_actions(run_gl, opener, argv):
 
 def test_api_allows_text_that_only_looks_like_a_quick_action(run_gl, opener):
     body = "See /merge_requests/7 and /approved-list.\nPlease rebase: run /rebase-helper, or merge via the UI /merge later"
+    # A lone \r does not start a line for GitLab, so this /approve is text; labels[] is an ordinary bracketed name.
+    body += "\r\nWindows line endings\r/approve\r\n/shrug see /approve\n/shrug /approved"
     opener.add(201, {"id": 1})
-    code, _, err = run_gl("api", "POST", "/projects/1/merge_requests/2/notes", f"body={body}")
+    code, _, err = run_gl("api", "POST", "/projects/1/merge_requests/2/notes", f"body={body}", "labels[]=sudo")
     assert code == 0, err
-    assert json.loads(opener.last.data) == {"body": body}
+    assert json.loads(opener.last.data) == {"body": body, "labels": ["sudo"]}
 
 
 def test_api_refuses_hash_in_path_before_network(run_gl, opener):

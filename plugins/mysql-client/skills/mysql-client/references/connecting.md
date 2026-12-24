@@ -107,7 +107,7 @@ mysql -S /var/run/mysqld/mysqld.sock -u reader
 mysql --host=127.0.0.1 --port=3306 -u reader     # forces TCP even when "localhost"
 ```
 
-`--host=localhost` selects the socket; `--host=127.0.0.1` forces TCP. This trips people up — if you need to talk to a port on the same host (e.g. a tunneled forwarder), say `127.0.0.1`.
+`--host=localhost` selects the socket; `--host=127.0.0.1` forces TCP. This trips people up — if you need to talk to a port on the same host (e.g. a tunneled forwarder), say `127.0.0.1`, or add `--protocol=TCP`. A `--port` beside `localhost` is not enough: MySQL's client ignores it and uses the socket. In a settings-file URL, `localhost:<port>` is TCP (from 0.5.4; before, the port was ignored there too).
 
 ## SSL / TLS
 

@@ -130,6 +130,8 @@ def url_to_cnf(raw, client="mysql"):
         "[client]",
         "host=" + host,
         "port=" + (port or "3306"),
+        # Both clients take host=localhost to mean the local Unix socket and then ignore the port: another server's, or none.
+        *(["protocol=TCP"] if port and host == "localhost" else []),
         "user=" + ini_value(unquote(user)),
         "password=" + ini_value(unquote(password)),
     ]

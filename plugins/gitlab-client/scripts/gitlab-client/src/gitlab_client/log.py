@@ -6,17 +6,20 @@ and expose bounded views. The full log is never returned to the caller as one bl
 from __future__ import annotations
 
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import GlError
 from .http import Client
 
 # CSI sequences (colours, erase-line, cursor moves) and OSC sequences (titles).
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # section_start:<unix ts>:<name>[collapsed=true]  /  section_end:<unix ts>:<name>
 SECTION_RE = re.compile(r"section_(start|end):(\d+):([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?")
-TERMINAL = {"success", "failed", "canceled", "skipped"}
+# Not "skipped": retrying an earlier job makes GitLab run a skipped one, under the id it already has.
+TERMINAL = {"success", "failed", "canceled"}
 DEFAULT_TAIL = 150
 
 
@@ -104,18 +107,31 @@ def section_body(lines: list[str], sections: list[Section], name: str) -> list[s
     return None
 
 
-def cache_path(cache_dir: Path, job_id: int) -> Path:
-    return cache_dir / f"job-{job_id}.log"
+def cache_path(cache_dir: Path, job_id: int, *, final: bool) -> Path:
+    """A trace read before the job ended has a name of its own, so it can't pass for the whole log later.
+    `job-<id>.log`, the one name both had up to 0.3.0, is never read: it may hold a partial trace."""
+    return cache_dir / f"job-{job_id}.{'final' if final else 'partial'}.log"
 
 
 def fetch_trace(client: Client, project_id: int, job_id: int, cache_dir: Path, *, refresh: bool = False) -> tuple[dict, Path, int]:
     """Return (job json, cached log path, size). Terminal jobs are cached; others re-download."""
     job = client.request("GET", f"/projects/{project_id}/jobs/{job_id}").json() or {}
-    path = cache_path(cache_dir, job_id)
-    if refresh or job.get("status") not in TERMINAL or not path.is_file():
+    final = job.get("status") in TERMINAL
+    path = cache_path(cache_dir, job_id, final=final)
+    if refresh or not final or not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "wb") as fh:
-            client.request("GET", f"/projects/{project_id}/jobs/{job_id}/trace", accept_json=False, stream_to=fh)
+        # A download that fails must not become the cached log, and two at once must not write to one file.
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".part")
+        tmp = Path(name)
+        try:
+            with open(fd, "wb") as fh:
+                resp = client.request("GET", f"/projects/{project_id}/jobs/{job_id}/trace", accept_json=False, stream_to=fh)
+            expected = resp.header("content-length")
+            if expected not in ("", str(resp.bytes_written)):
+                raise GlError(f"job {job_id}: the log download was cut off after {resp.bytes_written} of {expected} bytes; run the command again")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
     return job, path, path.stat().st_size
 
 

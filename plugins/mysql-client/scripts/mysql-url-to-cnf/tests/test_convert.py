@@ -67,6 +67,18 @@ def test_default_port():
     assert parse(url_to_cnf("mysql://u:pw@h/db"))["port"] == "3306"
 
 
+def test_localhost_with_a_port_forces_tcp():
+    # Both clients read host=localhost as "use the local socket" and ignore the port, whatever server owns that socket.
+    cnf = parse(url_to_cnf("mysql://u:pw@localhost:3307/db"))
+    assert (cnf["host"], cnf["port"], cnf["protocol"]) == ("localhost", "3307", "TCP")
+
+
+@pytest.mark.parametrize("host", ["localhost", "db.local:3307", "127.0.0.1:3307", "[::1]:3307"])
+def test_no_protocol_line_when_the_client_picks_the_right_one(host):
+    # `localhost` without a port keeps meaning the local socket; any other host is TCP already.
+    assert "protocol" not in parse(url_to_cnf(f"mysql://u:pw@{host}/db"))
+
+
 def test_no_database_line():
     assert "database" not in parse(url_to_cnf("mysql://u:pw@h:3306"))
 

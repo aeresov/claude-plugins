@@ -20,7 +20,7 @@ from typing import Any, TextIO
 
 from . import __version__, artifacts, diff, log
 from .errors import ConfigError, GlError, PolicyError
-from .http import Client, check_body_policy, check_write_policy, parse_params, path_query, project_fields, substitute_project
+from .http import Client, check_body_policy, check_write_policy, param_name, parse_params, path_query, project_fields, substitute_project
 from .project import Project, git_toplevel, resolve_project
 from .settings import Settings, load_settings, resolve_token
 
@@ -118,7 +118,7 @@ def cmd_api(ctx: Context, args: argparse.Namespace, out: TextIO) -> int:
     query = params if method == "GET" else None
     in_path = path_query(args.path)
     keys = [*params, *in_path, *(body if isinstance(body, dict) else [])]
-    if any(k.rstrip("[]") == "sudo" for k in keys):
+    if "sudo" in map(param_name, keys):
         raise PolicyError("refused by gitlab-client write policy: the sudo parameter (impersonation) is not allowed")
     if method != "GET":
         check_body_policy(keys, [body, in_path])

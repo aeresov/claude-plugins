@@ -39,6 +39,12 @@ else
   make_venv() { uv venv --python "$managed_python" --quiet; }
 fi
 
+# Sessions that open together launch together. One at a time from here, or a second launcher deletes the venv the first is
+# still building. The lock is on this directory (no file of its own). Without a usable `flock`, or after two minutes, the
+# launch goes on unlocked.
+exec 9<.
+flock -w 120 9 2>/dev/null || true
+
 # A venv that doesn't fit this host (an older launcher's, another interpreter's) would make `uv sync`
 # rebuild it on whatever interpreter uv prefers, so it is replaced here instead.
 if ! venv_fits; then
@@ -47,4 +53,5 @@ if ! venv_fits; then
 fi
 uv sync --quiet
 
+exec 9<&- # the server lives as long as its session
 exec uv run --quiet openvpn-mcp "$@"
