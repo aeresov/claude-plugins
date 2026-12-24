@@ -4,6 +4,8 @@ Two routes: `SHOW` commands (fast, ergonomic for single questions) and `INFORMAT
 
 Always filter `INFORMATION_SCHEMA` queries by `table_schema`. Without a filter you scan metadata for every database on the server; on large multi-tenant servers that's expensive enough to register on the slow log.
 
+**On a large schema these lists are cut at 1,000 rows without a warning,** `SHOW` included, because `--safe-updates` caps every result that has no `LIMIT` of its own. If you get exactly 1,000 rows, some tables, columns or keys are missing. Run the same query with `COUNT(*)`, narrow it by name, or put `SET SESSION sql_select_limit = DEFAULT;` first in the same invocation ([`safety-perimeter.md`](safety-perimeter.md)).
+
 ## `SHOW` shortcuts
 
 | You want                                | Run                                                  |

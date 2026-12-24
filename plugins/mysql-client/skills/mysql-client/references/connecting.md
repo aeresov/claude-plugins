@@ -86,15 +86,22 @@ For ephemeral configs (e.g. a credentials file produced by a secret manager):
 ```bash
 umask 077
 secret=$(mktemp --suffix=.cnf)
+pw=$(vault read -field=password secret/db/reader)
+pw=${pw//\\/\\\\}; pw=${pw//\"/\\\"}     # inside quotes, an option file reads \ and " specially
 cat > "$secret" <<EOF
 [client]
 host=db.internal
 user=reader
-password=$(vault read -field=password secret/db/reader)
+password="$pw"
+
+[mysql]
+init-command="SET SESSION TRANSACTION READ ONLY"
 EOF
-mysql --defaults-file="$secret" -e 'SELECT 1'
+mysql --defaults-file="$secret" --safe-updates -e 'SELECT 1'
 rm -f "$secret"
 ```
+
+Quote and escape the password as shown: unquoted, a `#` starts a comment, and the login fails with a shortened password (`Access denied`). Where the secret store holds a whole `mysql://` URL, let the bundled converter write the file instead ([`local-settings.md`](local-settings.md)).
 
 `--defaults-file` *replaces* the search path — your `~/.my.cnf` is ignored. Use `--defaults-extra-file` if you want it to layer on top instead.
 
@@ -133,13 +140,17 @@ mysql --login-path=prod-reader \
 
 The table above is MySQL's client. MariaDB's `mysql` / `mariadb` has no `--ssl-mode` and stops on it (`unknown variable 'ssl-mode=REQUIRED'`), whichever server it talks to. Its own options:
 
-| MySQL mode                                 | MariaDB client                   | What it does                                                                   |
-|--------------------------------------------|----------------------------------|--------------------------------------------------------------------------------|
-| `DISABLED`                                 | `--skip-ssl`                     | no TLS                                                                         |
-| `PREFERRED`                                | `--ssl`                          | TLS when the server offers it; otherwise an unencrypted login, with no warning |
-| `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` | `--ssl --ssl-verify-server-cert` | refuses a server without TLS; checks the certificate chain and the host name   |
+| MySQL mode                                 | MariaDB client                        | What it does                                                                   |
+|--------------------------------------------|---------------------------------------|--------------------------------------------------------------------------------|
+| `DISABLED`                                 | `--skip-ssl`                          | no TLS                                                                         |
+| `PREFERRED`                                | `--ssl --skip-ssl-verify-server-cert` | TLS when the server offers it; otherwise an unencrypted login, with no warning |
+| `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` | `--ssl --ssl-verify-server-cert`      | refuses a server without TLS; checks the certificate chain and the host name   |
 
-This client has no "must encrypt, don't verify": `--ssl-verify-server-cert` is the only option that makes it refuse an unencrypted connection, and it always checks chain and host name together. Without `--ssl-ca` it checks against the system CA store: an RDS Proxy passes as is (Amazon-issued certificate), an RDS/Aurora instance endpoint needs the AWS CA bundle. From MariaDB 10.10 `--ssl` is on by default, and from 11.4 `--ssl-verify-server-cert` too.
+This client has no "must encrypt, don't verify": `--ssl-verify-server-cert` is the only option that makes it refuse an unencrypted connection, and it checks chain and host name together. One exception: from 11.4 this client silently skips the check for `127.0.0.1` and `::1` (an SSH tunnel, a port mapping) unless it is given `--ssl-ca`. Without `--ssl-ca` it checks against the system CA store: an RDS Proxy passes as is (Amazon-issued certificate), an RDS/Aurora instance endpoint needs the AWS CA bundle. From MariaDB 10.10 `--ssl` is on by default, and from 11.4 `--ssl-verify-server-cert` too: such a client refuses a server without TLS, or with a certificate it can't verify, even when nothing in the settings asks for TLS.
+
+### In a settings-file URL
+
+A URL from `connection_cmd` carries the TLS settings with it: `?sslmode=verify-full&ssl-ca=/path/to/ca.pem`. The converter writes them for whichever client is installed, and refuses a URL whose TLS setting it can't pass on; the accepted names are in [`local-settings.md`](local-settings.md#tls-in-the-url).
 
 Either client: `SHOW SESSION STATUS LIKE 'Ssl_version';` shows what was negotiated — an empty value means the connection is not encrypted.
 
@@ -156,10 +167,10 @@ SELECT
   USER(),                   -- "reader@10.0.1.42" — the connection the server sees
   CURRENT_USER(),           -- "reader@%" — the granted identity
   DATABASE();               -- NULL if no default set
-SHOW GLOBAL VARIABLES LIKE 'super_read_only';
+SHOW VARIABLES WHERE Variable_name IN ('super_read_only', 'transaction_read_only', 'tx_read_only');
 ```
 
-The first query is portable across MySQL and MariaDB. `SHOW` returns no rows if `super_read_only` is unsupported (including MariaDB); report it as unavailable. Use the version/comment to choose the server-specific timeout in [`safety-perimeter.md`](safety-perimeter.md), and set it in every connection before workload queries. Do not carry a `SET SESSION` from one `mysql` invocation into another.
+Both are portable across MySQL and MariaDB. `SHOW` lists only the variables the server has: no `super_read_only` row (MariaDB) means unavailable. `transaction_read_only` / `tx_read_only` is this session, and `ON` means the server refuses its writes; how to get there is rule 4 in [`safety-perimeter.md`](safety-perimeter.md). Use the version/comment to choose the server-specific timeout in [`safety-perimeter.md`](safety-perimeter.md), and set it in every connection before workload queries. Do not carry a `SET SESSION` from one `mysql` invocation into another.
 
 Cross-check `USER()` vs `CURRENT_USER()`: they distinguish the connecting identity from the account whose grants apply. A wildcard host match is useful context; inspect its grants rather than assuming it is overprivileged.
 
@@ -176,14 +187,19 @@ If you don't have `SELECT` on the schemas you need, **stop and tell the user** �
 
 - **Amazon RDS / Aurora MySQL.** SSL is on by default; use the AWS CA bundle (`rds-combined-ca-bundle.pem`) with `--ssl-mode=VERIFY_IDENTITY`. The endpoint is `<id>.<region>.rds.amazonaws.com`. Cluster endpoints write; reader endpoints are forced read-only — verify with `@@read_only`.
 - **Google Cloud SQL.** Same SSL story; CA at `server-ca.pem`. Cloud SQL Proxy connects via a Unix socket — pair with `-S` not TCP.
-- **PlanetScale.** Uses MySQL wire protocol but enforces SSL and rejects some DDL. Always use the proxy or the published TLS cert.
+- **PlanetScale.** Uses MySQL wire protocol but enforces SSL and rejects some DDL. Always use the proxy or the published TLS cert. Vitess, which it runs on, accepts `SET SESSION TRANSACTION READ ONLY` and ignores it: the probe shows `OFF`, and only a read-only password keeps the session from writing.
 - **MariaDB.** Mostly drop-in for client purposes. `mysql_config_editor` isn't available — fall back to `~/.my.cnf`. New MariaDB packages ship the binary as `mariadb` (with a `mysql` symlink). `@@version_comment` is `"MariaDB Server"`.
 
 ## Common failure modes
 
 - **`Access denied for user 'reader'@'10.0.1.42'`** — wrong host part of the grant. Run `SHOW GRANTS;` (as the user that *does* work) for `'reader'@'%'` etc.
+- **`ERROR 1792 … Cannot execute statement in a READ ONLY transaction`** — not a connection problem: the session is read-only on purpose and the statement writes, perhaps inside a function or procedure. Hand it back to the user. An `EXPLAIN` of a write is refused too: explain `SELECT *` with the same tables and `WHERE`.
+- **`ERROR 1235 … READ ONLY has only noop implementation`, or another SQL error before any query ran** — the server or a proxy rejects the `init-command` that makes the session read-only. See "The read-only session" in [`safety-perimeter.md`](safety-perimeter.md).
 - **`mysql: unknown variable 'ssl-mode=…'`** — the client is MariaDB's (`mysql --version` says so), which has no `--ssl-mode`. Use its own options: [MariaDB's client](#mariadbs-client).
-- **`SSL connection error: SSL_CTX_set_default_verify_paths failed`** — `--ssl-ca` path is wrong or the CA bundle isn't readable.
+- **`SSL connection error: SSL_CTX_set_default_verify_paths failed`** (MariaDB's client: `TLS/SSL error: No such file or directory`) — the `ssl-ca` path is wrong or the CA bundle isn't readable. Write it in full: MariaDB's client does not expand `~`.
+- **`CA certificate is required if ssl-mode is VERIFY_CA or VERIFY_IDENTITY`** — MySQL's client has no default CA store. Add `--ssl-ca`, or `ssl-ca=` in a settings-file URL.
 - **`Can't connect to local MySQL server through socket`** — `--host=localhost` picked a socket that doesn't exist. Try `--host=127.0.0.1` or `-S <correct path>`.
-- **`ERROR 2026 (HY000): TLS/SSL error: Server certificate verification failed`** with `VERIFY_IDENTITY` — hostname doesn't match cert. Use `VERIFY_CA` if you're sure of the CA but not the hostname (e.g. behind a tunnel).
+- **`ERROR 2026 … certificate verify failed`** (MySQL's client) or **`… self-signed certificate in certificate chain`** (MariaDB's) — the server's certificate comes from another CA than the one checked against, often a private one. Name the server's CA with `ssl-ca`.
+- **`ERROR 2026 … Hostname verification failed`** or **`… Validation of SSL server certificate failed`** (MariaDB's client; MySQL's says `certificate verify failed` here too) — the host name isn't in the certificate, e.g. behind a tunnel. With MySQL's client use `VERIFY_CA` if you're sure of the CA. MariaDB's client can't check the CA alone: connect by a name the certificate holds.
+- **`ERROR 2026 … SSL is required`** (`but the server doesn't support it`) — the server offers no TLS. Tell the user; whether to go on without it (`sslmode=disable`) is their decision. MariaDB's client from 11.4 says this even when no setting asks for TLS.
 - **Auth plugin mismatch** (`Plugin '...' is not loaded`) — usually `mysql_native_password` vs `caching_sha2_password`. Older clients can't speak the newer plugin; upgrade `mysql-client` or have the user's account altered to `mysql_native_password` (server-side).

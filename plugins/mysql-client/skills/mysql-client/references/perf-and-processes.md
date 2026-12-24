@@ -85,7 +85,7 @@ SELECT object_type, object_schema, object_name,
        lock_type, lock_status,
        owner_thread_id, owner_event_id
 FROM performance_schema.metadata_locks
-WHERE owner_thread_id <> SYS.PS_THREAD_ID(CONNECTION_ID());
+WHERE owner_thread_id <> sys.ps_thread_id(CONNECTION_ID());
 ```
 
 To get the SQL behind a thread holding a blocking MDL, join to `performance_schema.threads` → `events_statements_current`:
@@ -103,7 +103,7 @@ WHERE t.thread_id IN (<thread_id_from_metadata_locks>);
 
 Built on top of `performance_schema` with friendlier views. Worth knowing:
 
-- `sys.statement_analysis` — same as the digest summary, pre-formatted.
+- `sys.statement_analysis` — same as the digest summary, pre-formatted for reading. Its latencies are text (`1.50 s`, `991.18 us`), so sorting on them gives the wrong order; sort on the raw twin, `sys.x$statement_analysis`. Every `sys` view with formatted times or sizes has an `x$` twin.
 - `sys.schema_table_statistics` — per-table read/write/lock stats.
 - `sys.schema_unused_indexes` — exactly what it sounds like (caveat: same sample-window warning).
 - `sys.innodb_buffer_stats_by_table` — what's hot in the buffer pool.
@@ -112,8 +112,16 @@ Built on top of `performance_schema` with friendlier views. Worth knowing:
 Example:
 
 ```sql
-SELECT * FROM sys.statement_analysis ORDER BY total_latency DESC LIMIT 10\G
+SELECT db, exec_count, rows_examined_avg,
+       ROUND(total_latency / 1e9, 2) AS total_ms,
+       ROUND(avg_latency   / 1e9, 2) AS avg_ms,
+       query
+FROM sys.x$statement_analysis
+ORDER BY total_latency DESC
+LIMIT 10\G
 ```
+
+From a shell, put it in single quotes or a `<<'SQL'` heredoc: inside double quotes the shell drops `$statement_analysis`.
 
 MariaDB doesn't ship `sys`; the underlying `performance_schema` queries still work.
 

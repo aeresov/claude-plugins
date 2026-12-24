@@ -2,6 +2,8 @@
 
 `mysql` has five output modes; pick the one whose audience matches. Wrong pick wastes tokens or breaks parsers.
 
+The examples show the output flags. What the safety perimeter asks for on every invocation comes on top: `--safe-updates`, and `--init-command='SET SESSION TRANSACTION READ ONLY'` unless the connection is the generated `--defaults-file`.
+
 ## Mode chooser
 
 | Flag                              | What you get                                                  | Use for                                          |
@@ -29,15 +31,17 @@ mysql --login-path=prod-reader -BN -e \
 
 ## TSV gotchas
 
-- **`NULL` is printed as the literal string `NULL`.** Distinguishing it from the string `'NULL'` requires `--raw` (which then doesn't escape — opposite problem) or wrapping the SELECT: `IFNULL(col, '<<NULL>>')`.
+- **`NULL` is printed as the literal string `NULL`**, exactly like the string `'NULL'`, with `--raw` too. Where the difference matters, ask SQL: select `col IS NULL` beside it, or wrap it as `IFNULL(col, '<<NULL>>')`.
 - **Tabs and newlines inside text fields** get backslash-escaped (`\t`, `\n`, `\\`) in `--batch` mode. `--raw` disables the escaping but breaks line-per-row parsing if any value contains a newline. Use `--batch` (the default escape) and post-process if downstream tools handle escapes; otherwise wrap values: `REPLACE(REPLACE(col, '\t', ' '), '\n', ' ')`.
 - **No JSON output.** `mysql` itself doesn't produce JSON. Options: use `mysqlsh -- --json=raw` (MySQL Shell, separate package) or build JSON server-side with `JSON_OBJECT()` / `JSON_ARRAYAGG()` and pull a single column:
   ```sql
   SELECT JSON_ARRAYAGG(JSON_OBJECT(
     'id', id, 'email', email, 'created_at', created_at
-  )) FROM users LIMIT 100;
+  )) FROM (SELECT id, email, created_at FROM users LIMIT 100) AS t;
   ```
-  Pulled with `mysql -BN -e '...' | jq .`, you have a valid JSON array.
+  Put the `LIMIT` in the subquery. After an aggregate it limits the one row the aggregate returns, so the array would hold the whole table; the 1,000-row cap doesn't stop that either, but [another limit](safety-perimeter.md#exactly-1000-rows-the-result-was-cut-off) may cut the array in the middle.
+
+  Pull it with `mysql -BNr -e "..." | jq .` (double quotes or a heredoc, because the SQL contains single quotes). The `-r` matters: without it `--batch` escapes the backslashes of the JSON a second time, so a quote, backslash, tab or newline in the data breaks the JSON or changes the value. Here `--raw` is safe, since JSON never contains a raw tab or newline.
 
 ## Vertical mode (`-E` / `\G`)
 
@@ -93,10 +97,13 @@ Pager is a CLI feature; it does nothing in `--execute` / `--batch` mode.
 By default `mysql` buffers the whole result set client-side before printing the first row. Two problems with that on big results: client OOMs, and you can't tail-pipe.
 
 ```bash
-mysql --login-path=prod-reader --batch --quick \
-  -e "SELECT * FROM events WHERE day = '2026-05-19'" \
-  | head -100
+mysql --login-path=prod-reader --safe-updates --batch --quick -e "
+  SET SESSION sql_select_limit = DEFAULT;
+  SELECT * FROM events WHERE day = '2026-05-19'" \
+  > events_2026-05-19.tsv
 ```
+
+Without the first statement `--safe-updates` ends the stream after 1,000 rows, with no message. With it, a read of more than about a million rows needs a higher `max_join_size` as well, or it stops with `ERROR 1104` ([`safety-perimeter.md`](safety-perimeter.md)).
 
 `--quick` keeps server-side cursor active for the duration of the read; you can't run another query on the same session until the current cursor drains. Don't combine `--quick` with `--vertical` for huge sets — vertical mode triples line count.
 
@@ -106,6 +113,7 @@ One-off multi-statement script after the connection probe has identified a MySQL
 
 ```bash
 mysql --login-path=prod-reader --safe-updates -BN <<'SQL'
+SET SESSION TRANSACTION READ ONLY;
 SET SESSION max_execution_time = 30000;
 SELECT @@hostname, @@read_only;
 SELECT table_schema, COUNT(*) FROM information_schema.tables GROUP BY table_schema;
@@ -124,7 +132,7 @@ mysql --login-path=prod-reader --safe-updates -BN < /path/to/queries.sql
 # mysql> source /path/to/queries.sql
 ```
 
-The SQL file must set the server-appropriate session timeout before its workload statements too.
+The SQL file must set the read-only session and the server-appropriate timeout before its workload statements too.
 
 ## Exit codes
 
