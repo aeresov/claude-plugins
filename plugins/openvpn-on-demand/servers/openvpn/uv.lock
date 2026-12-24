@@ -240,9 +240,10 @@ wheels = [
 
 [[package]]
 name = "openvpn-mcp"
-version = "0.15.2"
+version = "0.15.3"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "mcp" },
     { name = "pydantic" },
 ]
@@ -256,6 +257,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.5" },
     { name = "mcp", specifier = ">=1.2.0,<2" },
     { name = "pydantic", specifier = ">=2.0" },
 ]

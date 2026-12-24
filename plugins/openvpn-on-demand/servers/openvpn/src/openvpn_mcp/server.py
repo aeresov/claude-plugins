@@ -12,18 +12,24 @@ run in transient systemd units (``ovpn2.py``)."""
 
 from __future__ import annotations
 
+import functools
 import importlib
 import os
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import anyio
+import anyio.lowlevel
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.session import RequestResponder
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -122,6 +128,46 @@ def _backend() -> str:
 
 
 mcp = FastMCP("openvpn")
+
+# The tools take turns, in the order the calls came in: they share one VPN client, and none expects another at work.
+_TURNS = anyio.CapacityLimiter(1)
+
+
+def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """``mcp.tool``, but the function runs in a worker thread. mcp 1.x runs it on the event loop, where a connect keeps
+    the server from reading anything for up to half a minute. The client's cancellation of a call that waits was read
+    after that call had run: its tunnel opened anyway."""
+
+    def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs), limiter=_TURNS)
+            finally:
+                # The thread runs to its end even if the call was cancelled meanwhile. Stop here then: mcp has already
+                # answered a cancelled call, and answering it again would end the server.
+                await anyio.lowlevel.checkpoint()
+
+        mcp.tool(**options)(call)
+        return fn
+
+    return register
+
+
+def _keep_cancellation_in_its_request() -> None:
+    """A cancellation that arrives while the answer is being written ends the whole server in mcp 1.x: the request's
+    cancel scope catches it, but ``RequestResponder.__exit__`` drops the scope's word for that, so it goes on to the
+    server's task group."""
+    end_request = RequestResponder.__exit__
+
+    def __exit__(self: RequestResponder[Any, Any], *exc_info: Any) -> bool:
+        end_request(self, *exc_info)
+        return self._cancel_scope.cancelled_caught
+
+    setattr(RequestResponder, "__exit__", __exit__)  # noqa: B010 - a plain assignment doesn't type-check
+
+
+_keep_cancellation_in_its_request()
 
 # Split-DNS baseline: only the VPN's pushed domains go to its DNS servers, so inside systemd-resolved the tunnel doesn't
 # fight Tailscale / mDNS / other VPNs. Programs only benefit if they query systemd-resolved (dnscheck.py). Caller wins on collision.
@@ -496,7 +542,7 @@ def _ovpn2_disconnect(profile_name: str) -> VpnDisconnectedOk | VpnNotConnected 
     return VpnDisconnectedOk(profile_name=profile_name, session_cleared=bool(result.get("cleared")))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def vpn_status() -> VpnStatusResult:
     """List active VPN sessions with profile names and statuses, and say which backend (openvpn3 or openvpn2) this host uses.
     On a host with no usable VPN client this, like every tool here, answers `error` with what to install."""
@@ -608,7 +654,7 @@ def _start_session(profile_name: str, overrides: dict[str, Any] | None) -> VpnCo
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def vpn_connect(
     profile_name: Annotated[str, Field(description="Name of an already-imported OpenVPN3 config.")],
     overrides: Annotated[dict[str, Any] | None, Field(description=_OVERRIDES_FIELD_DESCRIPTION)] = None,
@@ -638,7 +684,7 @@ def _read_profile(ovpn_path: str, profile_name: str) -> str | VpnError:
         return VpnError(profile_name=profile_name, message=f"{path} is not valid UTF-8 ({exc}); re-encode it as UTF-8.")
 
 
-@mcp.tool(
+@_tool(
     description=_VPN_CONNECT_EPHEMERAL_DESCRIPTION,
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
@@ -714,7 +760,7 @@ def vpn_connect_ephemeral(
     return result
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 def vpn_disconnect(
     profile_name: Annotated[str, Field(description="Config name whose session should be torn down.")],
 ) -> VpnDisconnectResult:
