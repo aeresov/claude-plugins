@@ -157,3 +157,31 @@ kwarg or a `vars` value receives `null`; a template `always_run` reads it as fal
 fails. Give `get()` a default, or guard the stage with `skip_if`, where that would be
 wrong. In a matcher
 operand, write `null` itself to compare with `null`.
+
+### `null` inside text
+
+A template that is only part of a text (`"/users/{{ uid }}"`, `"Bearer {{ token }}"`) has no
+`null` to pass on. From 0.23 that is an error:
+
+```text
+Null value in expression '{{ uid }}': it rendered to None inside text, which would write the word None there; ...
+```
+
+In a request the stage fails before the request is sent. In a `response` step it fails once the
+response is in, so a POST has already taken effect. In the scenario's own `substitutions`,
+`client`, `auth` or `ssl` the scenario fails to initialize, even if no stage reads the value: the
+first stage fails and every later one is skipped, an `always_run` cleanup included (in
+`substitutions`, when a stage has a templated `parametrize`, the file fails collection instead).
+`validate` reports none of these.
+
+Below 0.23 it sends the word: `GET /users/None`, `Authorization: Bearer None`. The usual sources
+are a save whose JMESPath matched nothing and `env()` of a variable that is not set.
+
+- **An id or token a later request needs:** check it in the stage that returns it, in a step before
+  the save, so that stage fails on either version and names the field:
+  `{"verify": {"jmespath": {"data.id": {"type": "integer"}}}}`. Don't write `{{ uid or '' }}` there:
+  it sends the request to another URL.
+- **A value with a real fallback:** name it, as in `{{ env('API_HOST', 'localhost') }}` or
+  `{{ nickname or 'anonymous' }}`.
+- **A list that may hold `null`** (ids an `always_run` cleanup goes through):
+  `{{ [i for i in ids if i is not null] }}`.

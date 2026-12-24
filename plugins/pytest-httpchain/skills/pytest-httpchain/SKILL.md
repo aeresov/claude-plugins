@@ -14,7 +14,7 @@ pytest-httpchain is a pytest plugin for declarative HTTP API integration testing
 
 This skill owns scenario *authoring* and the *validate → fix* loop; the `pytest-httpchain` package (a dev dependency of the project under test) supplies the `validate` CLI and the pytest collection that run scenarios.
 
-This skill documents pytest-httpchain **0.21.1**. The installed package decides what a scenario may use: on an older one, stay inside [Version gates](#version-gates); on a newer one, or whenever a field name is in doubt, the `schema` subcommand prints the exact JSON Schema of the installed version, and `validate` has the last word.
+This skill documents pytest-httpchain **0.23.0**. The installed package decides what a scenario may use: on an older one, stay inside [Version gates](#version-gates); on a newer one, or whenever a field name is in doubt, the `schema` subcommand prints the exact JSON Schema of the installed version, and `validate` has the last word.
 
 ## Setup check (do this first)
 
@@ -41,6 +41,10 @@ Compare the installed version from the setup check before using a feature. Below
 | ≥0.20 | `operation_name` on a `graphql` body · `import` writing a recorded GraphQL request as a `graphql` body |
 | ≥0.20.1 | a context-manager factory fixture called in a connection's `params`, its resource held until that connection closes (released with the opening stage before) |
 | ≥0.21 | a `graphql` query holding templates checked at load (below) · `validate`/`resolve`/`show`/`graph` reading `httpchain_ref_parent_traversal_depth` from the pytest config (3 before, whatever it set) |
+| ≥0.22 | a user function's `kwargs` named `type`, `match`, `case` or `_` (`HTTPCHAIN000` before) |
+| ≥0.23 | a template *inside text* that renders to `null` failing its stage (at scenario level, the whole scenario): below, `/users/{{ uid }}` sends `/users/None`, and the stage passes where the server answers as expected ([guard the save](references/templates.md#null-inside-text)) |
+| ≥0.23 | reruns (`--reruns` of pytest-rerunfailures, flaky) of a failed stage: below, the rerun is skipped and **the run passes with the stage broken**, so don't rerun scenarios there |
+| ≥0.23 | `import` recognizing most secrets by name ([below](#import-recorded-traffic)) · reports and failure messages hiding the body fields whose name says they are secret (`password`, `refreshToken`): below, no body field is hidden. On any version a report the user pastes may still hold a credential (an XML or text body, a GraphQL query's text, `session_id`, `code`) |
 
 ---
 
@@ -64,7 +68,7 @@ Compare the installed version from the setup check before using a feature. Below
 - `fixtures` — pytest fixtures available to every stage (a stage's own `fixtures` add to them). Each stage is its own pytest test, so a function-scoped fixture (pytest's default) is set up and torn down again for every stage, with a fresh value: one the stages must share needs `scope="class"` or wider, or bind a generated value once in scenario `vars` (`"run_id": "{{ uuid4() }}"`). `marks` apply to every stage; an `xdist_group` mark belongs here, never on a stage (`HTTPCHAIN031`).
 - `auth` — default auth for every request (forms under [Authentication](#authentication)). A request's own `auth` overrides it.
 - `ssl` — `verify`: `true` / `false` / a CA-bundle path; `cert`: a client-cert path or `[cert_path, key_path]`.
-- `client` — the one HTTP client all stages share: `base_url` (makes stage URLs relative), `headers` and `params` sent with every request, `timeout` (default 30), `follow_redirects` (`true`), `max_redirects` (20), `proxy`, `http2` (`true`), `max_connections` (`null`, no limit), `max_keepalive_connections` (20). Cookies a response sets are sent by every later stage of the scenario.
+- `client` — the one HTTP client all stages share: `base_url` (makes stage URLs relative), `headers` and `params` sent with every request, `timeout` (default 30: the seconds each wait may take, to connect, to send or for more of the response, not the whole request), `follow_redirects` (`true`), `max_redirects` (20), `proxy`, `http2` (`true`), `max_connections` (`null`, no limit), `max_keepalive_connections` (20). Cookies a response sets are sent by every later stage of the scenario.
 - `connections` — named non-HTTP connections for `connection` stages: see [`references/connections.md`](references/connections.md).
 - Relative file paths (`ssl`, `body.binary`, uploaded files, `verify.body.schema`) resolve against the scenario file's directory.
 - Scenario-level `substitutions`/`auth`/`ssl`/`client` resolve once, before any fixture or save exists: a fixture there is an error (`HTTPCHAIN016`), and so is any other name the scenario `substitutions` do not define (`HTTPCHAIN017`). Read the environment with `env('VAR')`.
@@ -236,7 +240,7 @@ Use `{{ expr }}` syntax in any **value** (keys are never rendered — `HTTPCHAIN
 - **JSON literals:** `true`, `false`, `null` map to Python `True`, `False`, `None`.
 - **Objects** read by attribute or by key: `{{ user.id }}`, `{{ user['id'] }}`. Use the key form for a key that is no Python name or starts with `_` (`{{ doc['_id'] }}`), and for a saved object's key named like a dict method (`{{ order['items'] }}`).
 - **Literal braces:** `\{{` sends `{{` and opens no template — written `"\\{{name}}"` in the JSON file.
-- A template that renders to `null` on an optional check or setting fails the stage rather than switching it off.
+- A template that renders to `null` on an optional check or setting fails the stage rather than switching it off. Inside text it fails the stage from 0.23 and writes the word `None` below: [`references/templates.md`](references/templates.md#null-inside-text).
 - The engine refuses a statement, an assignment (`=` written for `==`), a lambda, an attribute starting with `_`, and `.format()` (`HTTPCHAIN037`/`038`).
 
 ## References
@@ -297,7 +301,14 @@ Invoke these through the selected interpreter as `"<test-python>" -B -m pytest_h
 
 ## Import recorded traffic
 
-`import` writes a starter scenario from traffic the user already has. It sends nothing, validates what it writes, and replaces secrets (tokens, passwords, cookies) with `{{ env('...') }}` placeholders that it lists on stderr.
+`import` writes a starter scenario from traffic the user already has. It sends nothing, validates what it writes, and replaces the secrets it recognizes with `{{ env('...') }}` placeholders that it lists on stderr.
+
+**Read the written file over for secrets every time, also when stderr lists none.** `import` goes by a value's name, and copies what it does not recognize in clear:
+
+- On every version: a secret whose name does not say so (`X-Session`, `pin`, a JWT in a field called `blob`), and any secret in JSON sent as `text/plain`.
+- Below 0.23 the names are a short list. `PRIVATE-TOKEN`, `JOB-TOKEN`, `X-Vault-Token`, `X-CSRF-Token`, `refreshToken`, `clientSecret`, the query parameters `api_token` and `sig`, and even `password` in the JSON of a `curl -d` without a `Content-Type` stay in the file. Suggest upgrading to 0.23 before importing traffic that carries credentials.
+
+Replace each one with `{{ env('NAME') }}` before the file is shown or committed, and don't repeat its value.
 
 ```bash
 "<test-python>" -B -m pytest_httpchain.cli import har session.har -o tests/test_checkout.http.json

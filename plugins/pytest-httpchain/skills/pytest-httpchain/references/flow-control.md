@@ -148,7 +148,7 @@ The wait before attempt *n* + 1 is `delay × backoff^(n − 1)`, capped at `max_
 
 A scenario's stages are one chain on shared state, so they must run on one worker, in order.
 
-- Supported: `--dist loadscope`, `--dist loadfile`, `--dist loadgroup`. Plain `-n 4` (`--dist load`), `each` and `worksteal` are rejected at collection.
+- Supported: `--dist loadscope`, `--dist loadfile`, `--dist loadgroup`. Plain `-n 4` (`--dist load`), `each` and `worksteal` are rejected at collection (below 0.23 also when set in `addopts` for a run without `-n`).
 - Under `--dist loadgroup`, an `xdist_group` mark in the **scenario's** `marks` (`"marks": ["xdist_group('db')"]`) keeps several scenarios on one worker, one after the other. `loadscope` and `loadfile` ignore it, so scenarios that must not overlap need `loadgroup`. On a stage, a group the scenario does not declare is `HTTPCHAIN031`, and a group name with a `]` after its last `@` is `HTTPCHAIN033`.
 - A stage name with `::` is `HTTPCHAIN032`: rename it (`Users: list`).
 - Under `--dist loadscope`, a stage's test id in brackets cannot contain `::` either: from a parametrize value (`"::1"`), explicit `ids`, or a fixture's params. `validate` passes it; collection of a scenario with more than one stage fails. Give the step (or fixture) `ids` without `::`, or use `loadfile`/`loadgroup`.

@@ -167,12 +167,14 @@ Create several resources, load one, then clean every one of them up:
     {
       "name": "delete resources",
       "always_run": "{{ exists('created_ids') }}",
-      "parallel": { "foreach": [{ "individual": { "id": "{{ created_ids }}" } }] },
+      "parallel": { "foreach": [{ "individual": { "id": "{{ [i for i in created_ids if i is not null] }}" } }] },
       "request": { "url": "/resources/{{ id }}", "method": "DELETE" },
       "response": [{ "verify": { "status": [204, 404] } }]
     }
   ]
 }
 ```
+
+The cleanup leaves out the `null` of an iteration that saved no id. With a `min_success_ratio` below 1 the list can hold one, and from 0.23 `/resources/{{ id }}` fails on it and cancels the deletes still to come ([why](templates.md#null-inside-text)); below, it sends `DELETE /resources/None`.
 
 The total iterations of one stage are capped by the `httpchain_max_parallel_iterations` ini option (default 10000). `parallel` runs iterations *within* one stage; running whole scenarios in parallel is pytest-xdist's job (see `flow-control.md`).
