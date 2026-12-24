@@ -953,6 +953,12 @@ def test_a_healthy_tunnel_has_no_violations(net):
     assert helper.tunnel_violations("ovodx", BASELINE) == ([], ["10.1.0.32/27", "10.0.0.0/16"])
 
 
+def test_an_ipv6_route_in_the_ipv4_list_is_a_violation(net):
+    net.tun_routes.append("fd00::/8")  # `ip -4` lists none; if one appears anyway, the tunnel comes down
+    problems, _ = helper.tunnel_violations("ovodx", BASELINE, LAN)
+    assert "unreadable route 'fd00::/8' on ovodx" in problems
+
+
 @pytest.mark.parametrize("dst", ["default", "0.0.0.0/1", "128.0.0.0/1", "8.8.8.0/24", "169.254.0.0/16", "10.0.0.0/7", "172.0.0.0/8"])
 def test_routes_outside_the_private_ranges_are_violations(net, dst):
     net.tun_routes = [dst]

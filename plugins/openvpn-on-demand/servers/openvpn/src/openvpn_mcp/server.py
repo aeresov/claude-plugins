@@ -36,9 +36,9 @@ def _import_openvpn3() -> tuple[Any, Any]:
     """The openvpn3 backend's two modules, or ``(None, None)`` where they don't import."""
     try:
         # Both ship as system packages (python3-dbus, openvpn3-client) reached via
-        # --system-site-packages; no type checker or venv-only environment can see them.
-        import dbus as dbus_module  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
-        import openvpn3 as openvpn3_module  # type: ignore[import-not-found]  # ty: ignore[unresolved-import]
+        # --system-site-packages; no venv-only environment can see them, so the type checker takes them as Any.
+        import dbus as dbus_module
+        import openvpn3 as openvpn3_module
     except ImportError:
         # Not an error by itself: a host without openvpn3-linux can still have the OpenVPN 2 backend.
         return None, None

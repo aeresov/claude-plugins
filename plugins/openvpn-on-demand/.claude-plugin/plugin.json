@@ -1,6 +1,6 @@
 {
   "name": "openvpn-on-demand",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "description": "Bring up an OpenVPN tunnel on demand before commands against private network resources, and tear it down at task end.",
   "author": {
     "name": "aeresov"
