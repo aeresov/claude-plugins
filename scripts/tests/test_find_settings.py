@@ -230,6 +230,16 @@ class FindSettingsTests(unittest.TestCase):
         self.settings(sub)
         self.assert_found(sub / "svc", sub)
 
+    def test_a_worktree_of_a_submodule_uses_the_submodules_file(self):
+        top, other = self.repo(), self.repo("other")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(other), "libs/sub", cwd=top)
+        sub = top / "libs/sub"
+        tree = self.worktree(sub)
+        self.settings(top)  # another repository's
+        self.assert_none(tree / "svc", [tree / "svc", tree, sub / "svc", sub], new=sub)
+        self.settings(sub)
+        self.assert_found(tree / "svc", sub)
+
     def test_the_file_is_never_printed(self):
         top = self.repo()
         self.settings(top)

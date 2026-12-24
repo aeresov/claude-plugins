@@ -87,7 +87,7 @@ def _stderr_warn(message: str) -> None:
 
 
 def read_file_settings(path: Path, warn: Warn = _stderr_warn) -> dict[str, str]:
-    if not path.is_file():
+    if not os.path.isfile(path):  # unlike Path.is_file, also for a folder that can't be looked into
         return {}
     data = parse_frontmatter(path.read_text(encoding="utf-8"))
     for key in data:
@@ -145,7 +145,8 @@ def load_settings(
     user_path = home / USER_FILE
     project_path = cwd / PROJECT_FILE
     # The two have the same name, so in a home folder, or anywhere below one that is a git repository, this is the user file.
-    project_file = {} if project_path == user_path else read_file_settings(project_path, warn)
+    same = os.path.realpath(project_path) == os.path.realpath(user_path)
+    project_file = {} if same else read_file_settings(project_path, warn)
     for key in PROJECT_FILE_IGNORED:
         if project_file.pop(key, None) is not None:
             warn(f"gl: warning: {project_path}: '{key}' ignored — a project file may only set 'project'")

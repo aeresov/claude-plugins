@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -242,6 +245,34 @@ def test_the_user_file_is_not_a_project_file(run_gl, opener, checkout):
     (main / ".claude" / "gitlab-client.local.md").write_text("---\nurl: https://gitlab.example.com\ntoken_cmd: echo tok\n---\n")
     assert project_asked_for(run_gl, opener, main / "svc", home=main) == ("mirror/proj", "remote:origin")
     assert project_asked_for(run_gl, opener, main, home=main) == ("mirror/proj", "remote:origin")
+
+
+def test_the_user_file_is_not_read_as_a_project_file_through_a_symlink(run_gl, opener, checkout, tmp_path):
+    # /home can be a link to /var/home: the current folder is then known by its real path, $HOME by the other one.
+    main, _ = checkout
+    (main / ".claude").mkdir()
+    (main / ".claude" / "gitlab-client.local.md").write_text("---\nurl: https://gitlab.example.com\ntoken_cmd: echo tok\n---\n")
+    (tmp_path / "home").symlink_to(main)
+    assert project_asked_for(run_gl, opener, main / "svc", home=tmp_path / "home") == ("mirror/proj", "remote:origin")
+
+
+def test_a_folder_that_cannot_be_searched_holds_no_project_file(run_gl, opener):
+    # Path.is_file raises for a `.claude` that belongs to somebody else and is closed; the search script says "no file".
+    base = Path(tempfile.mkdtemp())
+    root = os.geteuid() == 0  # may open any folder, so the test looks at it as somebody else
+    try:
+        base.chmod(0o755)
+        (base / ".claude").mkdir(mode=0o000)
+        if root:
+            os.seteuid(65534)
+        opener.add(200, PROJECT_JSON)
+        code, out, err = run_gl("project", "--project", "group/proj", cwd=base, home=base / "nobody")
+        assert (code, err) == (0, "") and json.loads(out)["resolved_from"] == "flag"
+    finally:
+        if root:
+            os.seteuid(0)
+        (base / ".claude").chmod(0o700)
+        shutil.rmtree(base)
 
 
 def test_project_file_is_read_from_cwd_without_git(run_gl, opener, checkout, monkeypatch, tmp_path):

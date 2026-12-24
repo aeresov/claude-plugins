@@ -58,7 +58,7 @@ class Context:
 
     def project_folder(self) -> Path:
         """The folder of the project-level settings file; the current one if there is none."""
-        return next((folder for folder in search(self.cwd)[0] if (folder / PROJECT_FILE).is_file()), self.cwd)
+        return next((folder for folder in search(self.cwd)[0] if os.path.isfile(folder / PROJECT_FILE)), self.cwd)
 
     @property
     def client(self) -> Client:

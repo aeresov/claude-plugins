@@ -15,7 +15,8 @@ Exit 0, found:  project=<folder>             run the file's commands there
                 ignored=<answer>             does git ignore the file: yes, no, tracked (it gets committed whatever
                                              .gitignore says), or unknown (no repository, or no git)
 Exit 1, none:   none: <where it looked>
-                new=<folder>                 a file here is found from every subfolder and worktree
+                new=<folder>                 a file here is found from every subfolder and worktree (without a main
+                                             checkout, as with a bare repository, only from this worktree)
 Exit 2:         it could not look; the reason is on stderr
 
 The file itself is not read. mysql-client, openvpn-on-demand and gitlab-client (whose `gl` imports `search`) ship the
@@ -53,10 +54,11 @@ def checkouts(cwd: Path) -> list[Path]:
     if top is None or top not in (cwd, *cwd.parents):
         return []
     first = git(cwd, "worktree", "list", "--porcelain")[1].partition("\n")[0]
-    main = Path(os.path.realpath(first[len("worktree ") :]))
-    # For a submodule and a bare or split repository git names the repository folder here, which is no checkout, and the
-    # main checkout can belong to somebody else than the worktree. Asking git about that folder itself settles both.
-    return [top, main] if first and main != top and toplevel(main) == main else [top]
+    # For a submodule git names the repository folder inside the superproject here, whose settings lead to the main
+    # checkout. A bare or split repository has none, and one that belongs to somebody else than the worktree doesn't count.
+    # Asking git about the folder it named settles all three.
+    main = toplevel(Path(first[len("worktree ") :])) if first else None
+    return [top, main] if main and main != top else [top]
 
 
 def search(cwd: Path) -> tuple[list[Path], Path]:

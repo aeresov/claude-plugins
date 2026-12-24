@@ -44,7 +44,7 @@ Two Markdown-with-frontmatter files, three keys total. Never shown to the assist
 | `project` | project file only | `group/subgroup/name` — pins the project when the git remote doesn't map |
 
 - **User:** `~/.claude/gitlab-client.local.md` — written by `gitlab-client-setup` (`/gitlab-client:setup` in Claude Code); required.
-- **Project:** `<repo>/.claude/gitlab-client.local.md` — optional. `gl` finds it from every subfolder and from the repository's git worktrees; a file nearer to where you work wins, so a worktree or a folder of a monorepo can have its own. Must be gitignored; `setup` adds `.claude/*.local.md` to `.gitignore` when it writes one.
+- **Project:** `<repo>/.claude/gitlab-client.local.md` — optional. `gl` finds it from every subfolder and from the repository's git worktrees (those of a bare repository each need a file of their own); a file nearer to where you work wins, so a worktree or a folder of a monorepo can have its own. Must be gitignored; `setup` adds `.claude/*.local.md` to `.gitignore` when it writes one.
 
 Minimum user file:
 

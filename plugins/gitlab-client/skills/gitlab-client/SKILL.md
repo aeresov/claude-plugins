@@ -31,7 +31,7 @@ Never read `~/.claude/gitlab-client.local.md` or `.claude/gitlab-client.local.md
 
 ## Which project?
 
-`gl` resolves the project in this order: `--project group/name` (or a numeric project id, or a pasted GitLab URL) → `project:` in the project's `.claude/gitlab-client.local.md` → the `origin` remote of the current repo (`--remote NAME` for another remote). It finds that file from a subfolder and from a git worktree of the repository too. `gl project` shows the result. Without git (bare Amazon Linux 2023) the remote can't be read and only the current directory is searched for the file: run `gl` from the project root or pass `--project`. In `gl api` paths write `:project` and it expands to the URL-encoded path:
+`gl` resolves the project in this order: `--project group/name` (or a numeric project id, or a pasted GitLab URL) → `project:` in the project's `.claude/gitlab-client.local.md` → the `origin` remote of the current repo (`--remote NAME` for another remote). It finds that file from a subfolder too, and from a git worktree the one in the main checkout (a bare repository has none: each worktree needs its own file). `gl project` shows the result. Without git (bare Amazon Linux 2023) the remote can't be read and only the current directory is searched for the file: run `gl` from the project root or pass `--project`. In `gl api` paths write `:project` and it expands to the URL-encoded path:
 
 ```bash
 gl api GET /projects/:project/merge_requests state=opened --fields iid,title,author.username,web_url
