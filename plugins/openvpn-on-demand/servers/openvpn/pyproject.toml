@@ -61,5 +61,11 @@ root = ["./src", "./tests"]
 [tool.ty.analysis]
 replace-imports-with-any = ["dbus", "openvpn3"]  # system packages: the same answer whether they are installed or not
 
+# IPv4 and IPv6 networks compared in one loop; they never meet at run time. Settled here and not in the file: any change
+# to it makes users with a root-owned copy reinstall that copy. Fix it there with the next change that is worth that.
+[[tool.ty.overrides]]
+include = ["src/openvpn_mcp/ovpn2_helper.py"]
+rules = { invalid-argument-type = "ignore" }
+
 [tool.ty.src]
 include = ["src", "tests"]

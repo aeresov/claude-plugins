@@ -103,7 +103,7 @@ PORT_RANGE = Path("/proc/sys/net/ipv4/ip_local_port_range")
 # How many addresses to leave out of one pushed prefix; with more, the prefix is left out. One in a /16 takes 16 routes.
 MAX_AROUND = 20
 
-PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
 
 # All of these are applied with fullmatch(): "$" would also match before a trailing newline, and a name ending in one
 # splits the unit's ExecStopPost path in two.
@@ -769,7 +769,7 @@ def host_networks() -> list[ipaddress.IPv4Network]:
 
 
 def _is_private(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    return isinstance(net, ipaddress.IPv4Network) and any(net.subnet_of(private) for private in PRIVATE_NETWORKS)
+    return any(net.subnet_of(private) for private in PRIVATE_NETWORKS if net.version == private.version)
 
 
 def pushed_routes(log: list[str]) -> tuple[list[str], list[str], bool]:
@@ -955,7 +955,7 @@ def tunnel_violations(device: str, baseline: dict[tuple[str, str], tuple[str, st
     for route in _json_cmd(["ip", "-j", "-4", "route", "show", "dev", device]) or []:
         dst = str(route.get("dst", ""))
         try:
-            net = ipaddress.IPv4Network("0.0.0.0/0" if dst == "default" else dst, strict=False)
+            net = ipaddress.ip_network("0.0.0.0/0" if dst == "default" else dst, strict=False)
         except ValueError:
             problems.append(f"unreadable route {dst!r} on {device}")
             continue
