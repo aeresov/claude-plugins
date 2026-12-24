@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -563,6 +564,9 @@ class FakeNet:
         self.addr_change_rc = 0
         self.addr_changes: list[list[str]] = []
         self.older: dict[str, str] = {}  # prefix -> a device that already had a route for it
+        self.metrics: dict[str, int] = {}  # what each route was added with
+        self.own = {"10.0.0.66"}  # addresses this host has: `ip route get` refuses to send from any other
+        self.reach_from: dict[tuple[str, str], tuple[str, str, str]] = {}  # (address, source) -> route, where an `ip rule` looks at the source
         self.device = "ovodx"
         self.on_check = lambda: None  # called when the tunnel's address is looked at, i.e. while the checks run
         self.fallback = helper._run
@@ -587,12 +591,17 @@ class FakeNet:
         if argv[:6] == ["ip", "-j", "-4", "route", "show", "exact"]:
             mine = [{"dst": argv[6], "dev": self.device}] if argv[6] in self.tun_routes else []
             return ([{"dst": argv[6], "dev": self.older[argv[6]]}] if argv[6] in self.older else []) + mine
+        if argv[:6] == ["ip", "-j", "-4", "route", "show", "root"]:
+            net = ipaddress.IPv4Network(argv[6])
+            routes = [(dst, self.device) for dst in self.tun_routes] + list(self.older.items())
+            # Like `ip`: a /32 is printed without its length.
+            return [{"dst": dst[:-3] if dst.endswith("/32") else dst, "dev": dev} for dst, dev in routes if ipaddress.IPv4Network(dst).subnet_of(net)]
         if argv[:6] == ["ip", "-j", "-6", "route", "show", "dev"]:
             return [{"dst": dst} for dst in self.tun_routes6]
         raise AssertionError(argv)
 
     def metric(self, dst: str) -> int:
-        return self.connected_metric if dst in self.connected else helper.ROUTE_METRIC
+        return self.connected_metric if dst in self.connected else self.metrics.get(dst, helper.ROUTE_METRIC)
 
     def run(self, argv: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
         if argv[:3] == ["ip", "addr", "change"]:
@@ -603,16 +612,20 @@ class FakeNet:
             return subprocess.CompletedProcess(argv, self.addr_change_rc, "", "" if self.addr_change_rc == 0 else 'Error: either "local" is duplicate, or "metric" is a garbage.')
         if argv[:4] == ["ip", "-j", "route", "get"]:
             route = self.reach.get(argv[4], ("unicast", "10.0.0.1", "ens5"))
+            if argv[5:]:
+                assert argv[5] == "from" and len(argv) == 7, argv
+                route = self.reach_from.get((argv[4], argv[6]), route) if argv[6] in self.own else None
             if route is None:
                 return subprocess.CompletedProcess(argv, 2, "", "RTNETLINK answers: Network is unreachable")
             entry = {"dst": argv[4], "dev": route[2], **({"gateway": route[1]} if route[1] else {}), **({"type": "local"} if route[0] == "local" else {})}
             return subprocess.CompletedProcess(argv, 0, json.dumps([entry]), "")
         if argv[:3] == ["ip", "route", "append"]:
             prefix, device = argv[3], argv[5]
-            assert argv[4] == "dev" and argv[6:] == ["metric", str(helper.ROUTE_METRIC)], argv  # bound to the device, at our metric
+            assert argv[4] == "dev" and argv[6] == "metric" and len(argv) == 8 and int(argv[7]) >= helper.ROUTE_METRIC, argv  # bound to the device, at our metric
             if prefix in self.add_errors:
                 return subprocess.CompletedProcess(argv, 2, "", self.add_errors[prefix])
             self.added.append(prefix)
+            self.metrics[prefix] = int(argv[7])
             self.tun_routes.append(prefix)
             for addr in self.captures.get(prefix, []):
                 self.displaced[addr] = self.reach.get(addr, ("unicast", "10.0.0.1", "ens5"))
@@ -620,6 +633,7 @@ class FakeNet:
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:3] == ["ip", "route", "del"]:
             prefix = argv[3]
+            assert argv[4:] == ["dev", argv[5], "metric", str(self.metrics[prefix])], argv
             self.deleted.append(prefix)
             self.tun_routes.remove(prefix)
             for addr in self.captures.get(prefix, []):
@@ -628,17 +642,18 @@ class FakeNet:
         return self.fallback(argv, **kwargs)
 
 
-BASELINE: dict[str, tuple[str, str, str] | None] = {
-    "10.0.0.1": ("unicast", "", "ens5"),
-    "10.0.0.2": ("unicast", "", "ens5"),
-    "169.254.169.254": ("unicast", "10.0.0.1", "ens5"),
+# (address, the address of this host it is reached from: "" for whichever the kernel picks) -> route
+BASELINE: dict[tuple[str, str], tuple[str, str, str] | None] = {
+    ("10.0.0.1", ""): ("unicast", "", "ens5"),
+    ("10.0.0.2", ""): ("unicast", "", "ens5"),
+    ("169.254.169.254", ""): ("unicast", "10.0.0.1", "ens5"),
 }
 
 
 @pytest.fixture
 def net(monkeypatch) -> FakeNet:
     fake = FakeNet(monkeypatch)
-    fake.reach.update({addr: route for addr, route in BASELINE.items() if route})
+    fake.reach.update({addr: route for (addr, _), route in BASELINE.items() if route})
     return fake
 
 
@@ -663,7 +678,7 @@ def test_install_routes_takes_out_a_prefix_that_captures_a_protected_address(net
     skipped = helper.install_routes("ovodx", ["10.0.0.2/32", "10.201.0.0/16"], BASELINE)
     assert skipped == ["10.0.0.2/32: it would take over 10.0.0.2 (this host's gateway, DNS server or metadata address)"]
     assert net.deleted == ["10.0.0.2/32"] and net.tun_routes[-1] == "10.201.0.0/16"
-    assert helper.route_to("10.0.0.2") == BASELINE["10.0.0.2"]
+    assert helper.route_to("10.0.0.2") == BASELINE["10.0.0.2", ""]
 
 
 def test_install_routes_reports_every_route_it_could_not_add(net):
@@ -703,6 +718,150 @@ def test_install_routes_leaves_the_hosts_own_network_alone(net, prefix):
     skipped = helper.install_routes("ovodx", [prefix, "10.0.0.0/16"], BASELINE, LAN)
     assert skipped == [f"{prefix}: inside 10.0.0.0/24, a network this host is directly attached to; those addresses stay local"]
     assert net.added == ["10.0.0.0/16"]  # the wider prefix the real VPN pushes is still carried
+
+
+CLIENT = "10.0.2.7"  # a bastion in another subnet, holding the SSH session this host is managed through
+OWN = "10.0.0.66"  # the address of this host it is connected to
+VIA_GATEWAY = ("unicast", "10.0.0.1", "ens5")
+WITH_CLIENT = {**BASELINE, (CLIENT, OWN): VIA_GATEWAY}
+
+
+def test_install_routes_routes_around_a_machine_connected_to_this_host(net):
+    # The VPN pushes the /16 the bastion is in too. Replies to it must not go down the tunnel; everything else may.
+    net.captures["10.0.0.0/16"] = [CLIENT]
+    skipped = helper.install_routes("ovodx", ["10.0.0.0/16", "172.16.5.0/24"], WITH_CLIENT, LAN)
+    assert skipped == ["10.0.2.7/32: left out of 10.0.0.0/16, because it has a connection open to this host that the tunnel would have cut"]
+    assert helper.route_to(CLIENT) == VIA_GATEWAY
+    carried = [ipaddress.IPv4Network(route) for route in net.tun_routes[1:]]
+    assert carried.pop(0) == ipaddress.IPv4Network("172.16.5.0/24") and ipaddress.IPv4Network("10.0.0.0/16") not in carried
+    assert not any(ipaddress.IPv4Address(CLIENT) in piece for piece in carried)
+    assert sum(piece.num_addresses for piece in carried) == 65535  # the whole /16 but one address
+
+
+def test_a_prefix_is_split_around_several_addresses():
+    # Two people logged in: everything but their two addresses is still covered.
+    pieces = [ipaddress.IPv4Network(piece) for piece in helper._around(ipaddress.IPv4Network("10.0.0.0/16"), [CLIENT, "10.0.9.9"])]
+    assert sum(piece.num_addresses for piece in pieces) == 65534
+    assert not any(ipaddress.IPv4Address(addr) in piece for addr in (CLIENT, "10.0.9.9") for piece in pieces)
+
+
+def test_install_routes_splits_only_around_the_machines_it_would_have_cut(net):
+    # 10.0.5.9 sits behind a static 10.0.5.0/24 of the host's own and keeps it. Pieces cut around it too would be longer
+    # than that /24 and take the rest of it.
+    net.captures["10.0.0.0/16"] = [CLIENT]
+    skipped = helper.install_routes("ovodx", ["10.0.0.0/16"], {**WITH_CLIENT, ("10.0.5.9", OWN): VIA_GATEWAY}, LAN)
+    assert len(skipped) == 1 and "10.0.4.0/22" in net.tun_routes
+
+
+def test_pieces_give_way_to_a_prefix_another_vpn_pushes(net):
+    # Whole, a /8 loses to another tunnel's /16 by its length. Its pieces include /16s, so their metric has to say it.
+    net.captures.update({"10.0.0.0/8": [CLIENT], "10.0.0.0/16": [CLIENT]})
+    helper.install_routes("ovodx", ["10.0.0.0/8", "10.1.0.0/16"], WITH_CLIENT, LAN)
+    assert net.metrics["10.2.0.0/15"] == helper.ROUTE_METRIC + 24
+    assert net.metrics["10.1.0.0/16"] == helper.ROUTE_METRIC  # pushed as such: not a piece, though it is one of the /8 too
+    net.tun_routes, net.metrics = [], {}
+    helper.install_routes("ovody", ["10.0.0.0/16"], WITH_CLIENT, LAN)
+    assert set(net.metrics.values()) == {helper.ROUTE_METRIC, helper.ROUTE_METRIC + 16}  # the /16 that was tried, and its pieces
+
+
+def test_install_routes_adds_the_pieces_of_overlapping_prefixes_once(net):
+    # The kernel answers "File exists" to the same route twice, which would be reported as a route that is missing.
+    net.captures.update({"10.0.0.0/8": [CLIENT], "10.0.0.0/16": [CLIENT]})
+    skipped = helper.install_routes("ovodx", ["10.0.0.0/8", "10.0.0.0/16", "10.0.128.0/17"], WITH_CLIENT, LAN)
+    assert [note.split(",")[0] for note in skipped] == ["10.0.2.7/32: left out of 10.0.0.0/8", "10.0.2.7/32: left out of 10.0.0.0/16"]
+    assert len(net.tun_routes) == len(set(net.tun_routes)) and "10.0.128.0/17" in net.tun_routes
+
+
+def test_install_routes_leaves_a_prefix_whole_when_the_client_keeps_its_route(net):
+    # A neighbour, or a machine behind a static route of the host's own: the longer prefix wins anyway, and pieces of
+    # the pushed one could be longer still.
+    assert helper.install_routes("ovodx", ["10.0.0.0/16"], WITH_CLIENT, LAN) == []
+    assert net.added == ["10.0.0.0/16"] and net.deleted == []
+
+
+def test_install_routes_drops_a_pushed_route_for_a_connected_machine_itself(net):
+    net.captures["10.0.2.7/32"] = [CLIENT]
+    skipped = helper.install_routes("ovodx", ["10.0.2.7/32"], WITH_CLIENT, LAN)
+    assert len(skipped) == 1 and skipped[0].startswith("10.0.2.7/32: left out of 10.0.2.7/32, because")
+    assert net.tun_routes == ["10.1.0.32/27"] and helper.route_to(CLIENT) == VIA_GATEWAY
+
+
+def test_install_routes_still_drops_the_whole_prefix_for_a_dns_server(net):
+    net.captures["10.0.0.0/16"] = [CLIENT, "10.0.0.2"]
+    skipped = helper.install_routes("ovodx", ["10.0.0.0/16"], WITH_CLIENT)
+    assert skipped == ["10.0.0.0/16: it would take over 10.0.0.2 (this host's gateway, DNS server or metadata address)"]
+    assert net.tun_routes == ["10.1.0.32/27"]
+
+
+def test_install_routes_drops_a_prefix_with_too_many_connected_machines_to_route_around(net, monkeypatch):
+    clients = [f"10.0.{n}.7" for n in range(2, 250)]
+    baseline = {**BASELINE, **{(addr, OWN): VIA_GATEWAY for addr in clients}}
+    net.captures["10.0.0.0/16"] = clients
+    lookups: list[str] = []
+    route_to = helper.route_to
+    monkeypatch.setattr(helper, "route_to", lambda addr, source="": lookups.append(addr) or route_to(addr, source))
+    skipped = helper.install_routes("ovodx", ["10.0.0.0/16"], baseline, LAN)
+    assert skipped == [f"10.0.0.0/16: more than {helper.MAX_AROUND} machines in it have a connection open to this host that the tunnel would have cut, too many to route around"]
+    assert net.added == ["10.0.0.0/16"] and net.tun_routes == ["10.1.0.32/27"]
+    # The prefix is in place while the addresses are looked up, and every one of those sessions waits for it to go.
+    assert len(lookups) <= helper.MAX_AROUND + len(BASELINE) + 1
+
+
+def proc_tcp(*rows: tuple[str, int, str, int, str]) -> str:
+    """Rows of /proc/net/tcp or tcp6 as the kernel prints them: each 32-bit word of an address in the machine's own byte order."""
+
+    def end(addr: str, port: int) -> str:
+        packed = ipaddress.ip_address(addr).packed
+        return "".join(f"{int.from_bytes(packed[i : i + 4], sys.byteorder):08X}" for i in range(0, len(packed), 4)) + f":{port:04X}"
+
+    lines = [
+        f"{n:4d}: {end(local, lport)} {end(remote, rport)} {state} 00000000:00000000 00:00000000 00000000     0        0 {4000 + n} 1"
+        for n, (local, lport, remote, rport, state) in enumerate(rows)
+    ]
+    return "\n".join(["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode", *lines]) + "\n"
+
+
+ESTABLISHED, TIME_WAIT, LISTEN = "01", "06", "0A"
+
+
+def test_connected_clients_are_the_private_machines_connected_to_a_service_here(monkeypatch, tmp_path):
+    tcp, tcp6 = tmp_path / "tcp", tmp_path / "tcp6"
+    monkeypatch.setattr(helper, "PROC_TCP", (tcp, tcp6))
+    monkeypatch.setattr(helper, "PORT_RANGE", tmp_path / "range")
+    (tmp_path / "range").write_text("32768\t60999\n")
+    tcp.write_text(
+        proc_tcp(
+            ("0.0.0.0", 22, "0.0.0.0", 0, LISTEN),
+            ("10.0.0.66", 22, "10.0.2.7", 50022, ESTABLISHED),
+            ("10.0.0.66", 22, "10.0.2.7", 50023, ESTABLISHED),
+            ("10.0.0.66", 22, "8.8.4.4", 50024, ESTABLISHED),  # no tunnel route covers a public address
+            ("10.0.0.66", 22, "10.0.2.8", 50025, TIME_WAIT),
+            ("127.0.0.1", 22, "127.0.0.1", 50026, ESTABLISHED),
+            # sshd was moved to another port with this session open: nothing listens on 2200 now, but no program is given
+            # that port for a connection of its own either.
+            ("10.0.0.66", 2200, "10.0.6.7", 50027, ESTABLISHED),
+            # Outbound: a pool that outlived the last tunnel. It is what the VPN is for, not something to keep out of it.
+            ("10.0.0.66", 41000, "10.20.1.5", 3306, ESTABLISHED),
+        )
+    )
+    inbound = [("10.0.2.7", "10.0.0.66"), ("10.0.6.7", "10.0.0.66")]
+    assert helper.connected_clients() == inbound  # a host booted without IPv6 has no tcp6
+    tcp6.write_text(
+        proc_tcp(
+            ("::", 2222, "::", 0, LISTEN),
+            ("::ffff:10.0.0.66", 2222, "::ffff:192.168.7.9", 50030, ESTABLISHED),  # IPv4 on a dual-stack socket: sshd's usual one
+            ("::ffff:10.0.0.66", 22, "::ffff:172.16.3.4", 50031, ESTABLISHED),
+            ("fd00::66", 2222, "fd00::7", 50032, ESTABLISHED),
+        )
+    )
+    assert helper.connected_clients() == [*inbound, ("192.168.7.9", "10.0.0.66"), ("172.16.3.4", "10.0.0.66")]
+
+
+def test_connected_clients_reads_this_kernels_own_table(monkeypatch):
+    monkeypatch.setattr(helper, "PRIVATE_NETWORKS", (ipaddress.ip_network("127.0.0.0/8"),))
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        with socket.create_connection(server.getsockname(), source_address=("127.0.0.77", 0)):
+            assert ("127.0.0.77", "127.0.0.1") in helper.connected_clients()
 
 
 def test_the_tunnels_own_route_is_moved_below_the_hosts_routes(net):
@@ -746,6 +905,23 @@ def test_shadowed_routes_name_the_device_that_keeps_the_traffic(net):
         "10.1.0.32/27: ens5 already has a route for it and keeps that traffic until its route is gone",
         "10.77.0.0/16: ovodother already has a route for it and keeps that traffic until its route is gone",
     ]
+
+
+def test_shadowed_routes_name_a_tunnel_that_has_parts_of_a_prefix(net):
+    # The other tunnel's /8 was split around a machine: its pieces are longer than this tunnel's /16 and win.
+    net.tun_routes += ["10.0.0.0/16", "10.0.7.0/24", "10.9.9.9/32"]
+    net.older = {"10.0.128.0/17": "ovodother", "10.0.64.0/18": "ovodother", "10.0.0.0/24": "ens5"}
+    assert helper.shadowed_routes("ovodx", ["10.0.0.0/16", "10.9.9.9/32"]) == [
+        "10.0.0.0/16: ovodother has routes for parts of it and keeps the traffic for those until they are gone"
+    ]
+
+
+def test_shadowed_routes_ignore_the_same_prefix_of_another_tunnel_that_comes_second(net, monkeypatch):
+    net.tun_routes += ["10.9.9.9/32"]
+    json_cmd = net.json_cmd
+    others = {"exact": [{"dst": "10.9.9.9", "dev": "ovodx"}, {"dst": "10.9.9.9", "dev": "ovodother"}]}
+    monkeypatch.setattr(helper, "_json_cmd", lambda argv: others["exact"] if argv[-1] == "10.9.9.9/32" else json_cmd(argv))
+    assert helper.shadowed_routes("ovodx", ["10.9.9.9/32"]) == []
 
 
 def test_close_ipv6_switches_the_device_off_and_reads_it_back(monkeypatch, tmp_path):
@@ -813,10 +989,31 @@ def test_protected_address_reached_differently_is_a_violation(net):
     ]
 
 
+def test_a_connected_machine_reached_differently_is_a_violation(net):
+    net.reach[CLIENT] = ("unicast", "", "ovodx")  # the VPN's own address pool covers it: not a route the helper can split
+    problems, _ = helper.tunnel_violations("ovodx", WITH_CLIENT)
+    assert problems == ["10.0.2.7 (a machine connected to this host) is reached differently with the tunnel up: via 10.0.0.1 on ens5 before, directly on ovodx now"]
+
+
+def test_a_connected_machine_is_looked_up_from_the_address_it_is_connected_to(net):
+    # `ip rule from 10.0.0.66 lookup 101`: replies to it never look at the table the tunnel's routes are in.
+    net.reach_from[(CLIENT, "10.0.0.66")] = VIA_GATEWAY
+    net.reach[CLIENT] = ("unicast", "", "ovodx")
+    net.captures["10.0.0.0/16"] = [CLIENT]
+    assert helper.install_routes("ovodx", ["10.0.0.0/16"], WITH_CLIENT, LAN) == [] and net.deleted == []
+    assert helper.tunnel_violations("ovodx", WITH_CLIENT)[0] == []
+
+
+def test_the_vpn_handing_out_a_connected_machines_address_is_a_violation(net):
+    net.addrs[0] = {"family": "inet", "local": CLIENT, "prefixlen": 32}
+    problems, _ = helper.tunnel_violations("ovodx", WITH_CLIENT)
+    assert problems == ["the VPN gave the tunnel the address 10.0.2.7, which is a machine connected to this host"]
+
+
 def test_protected_address_with_no_route_before_or_after_is_fine(net):
     # A nameserver in resolv.conf the host never could reach: nothing was taken over, and the check must not blow up.
     net.reach["192.0.2.53"] = None
-    assert helper.tunnel_violations("ovodx", {**BASELINE, "192.0.2.53": None})[0] == []
+    assert helper.tunnel_violations("ovodx", {**BASELINE, ("192.0.2.53", ""): None})[0] == []
 
 
 def test_ipv6_on_the_tunnel_other_than_link_local_is_a_violation(net):
@@ -889,6 +1086,7 @@ class FakeHost:
         monkeypatch.setattr(helper, "RUN_DIR", self.run_dir)
         monkeypatch.setattr(helper, "BYO_DIR", self.byo_dir)
         monkeypatch.setattr(helper, "RESOLV_CONFS", ())
+        monkeypatch.setattr(helper, "PROC_TCP", ())  # nobody is connected to this host
         # A tun device appears with IPv6 on, like on the real host; its switch shows up when the unit starts.
         self.ipv6_conf = tmp_path / "ipv6conf"
         self.ipv6_conf.mkdir()
@@ -1277,6 +1475,68 @@ def test_up_leaves_out_pushed_routes_inside_the_hosts_own_network(host):
         "10.0.0.1/32: inside 10.0.0.0/24, a network this host is directly attached to; those addresses stay local",
         "10.0.0.128/25: inside 10.0.0.0/24, a network this host is directly attached to; those addresses stay local",
     ]
+
+
+def connections(monkeypatch, tmp_path, *established: tuple[str, int, str, int]) -> None:
+    table = tmp_path / "tcp"
+    table.write_text(proc_tcp(("0.0.0.0", 22, "0.0.0.0", 0, LISTEN), *((*row, ESTABLISHED) for row in established)))
+    monkeypatch.setattr(helper, "PROC_TCP", (table,))
+
+
+def test_up_keeps_the_ssh_session_this_host_is_managed_through(host, monkeypatch, tmp_path):
+    connections(monkeypatch, tmp_path, ("10.0.0.66", 22, CLIENT, 50022), ("10.0.0.66", 22, "10.0.0.1", 50023))
+    host.states = [ABSENT, CONNECTED]
+    host.net.captures["10.0.0.0/16"] = [CLIENT]
+    result = helper.cmd_up("demo", byo=False, profile_text=AWS_PROFILE)
+    assert result["status"] == "connected" and result["protected"] == ["169.254.169.254", "10.0.0.1", CLIENT]
+    assert helper.route_to(CLIENT) == ("unicast", "10.0.0.1", "ens5")
+    assert "10.0.128.0/17" in result["routes"] and "10.0.0.0/16" not in result["routes"]
+    assert [note.split(":")[0] for note in result["skipped_routes"]] == ["10.0.2.7/32"]
+
+
+@pytest.mark.parametrize("own", [["10.0.4.5", OWN], [OWN, "10.0.4.5"]])
+def test_up_keeps_both_sessions_of_a_machine_connected_to_two_addresses_of_this_host(host, monkeypatch, tmp_path, own):
+    # `ip rule from 10.0.4.5 lookup 101`, as on a host with a second interface: from there the tunnel changes nothing,
+    # from the other address it does. /proc/net/tcp lists the two in any order.
+    connections(monkeypatch, tmp_path, *((addr, 22, CLIENT, 50022 + n) for n, addr in enumerate(own)))
+    host.net.own.add("10.0.4.5")
+    host.net.reach_from[(CLIENT, "10.0.4.5")] = ("unicast", "10.0.4.1", "ens6")
+    host.net.captures["10.0.0.0/16"] = [CLIENT]
+    host.states = [ABSENT, CONNECTED]
+    result = helper.cmd_up("demo", byo=False, profile_text=AWS_PROFILE)
+    assert result["status"] == "connected" and result["protected"] == ["169.254.169.254", "10.0.0.1", CLIENT]
+    assert "10.0.0.0/16" not in result["routes"] and helper.route_to(CLIENT, OWN) == VIA_GATEWAY
+    assert [note.split(":")[0] for note in result["skipped_routes"]] == ["10.0.2.7/32"]
+
+
+def test_up_does_not_split_a_prefix_around_a_gateway_that_is_connected_to_this_host(host, monkeypatch, tmp_path):
+    # Losing the gateway loses everything: that it also has a connection open does not make it one of the clients.
+    connections(monkeypatch, tmp_path, (OWN, 22, "10.0.0.1", 50022))
+    host.net.captures["10.0.0.0/16"] = ["10.0.0.1"]
+    host.states = [ABSENT, CONNECTED]
+    result = helper.cmd_up("demo", byo=False, profile_text=AWS_PROFILE)
+    assert result["skipped_routes"] == ["10.0.0.0/16: it would take over 10.0.0.1 (this host's gateway, DNS server or metadata address)"]
+
+
+def test_up_reads_who_is_connected_before_the_tunnel_exists(host, monkeypatch, tmp_path):
+    # The VPN's own address pool covers the client, so its route is gone the moment OpenVPN is up. Read after that, the
+    # new route would pass for the one it always had.
+    connections(monkeypatch, tmp_path, ("10.0.0.66", 22, CLIENT, 50022))
+    host.states = [ABSENT, CONNECTED]
+    host.on_start = lambda: host.net.reach.update({CLIENT: ("unicast", "", helper.device_name("demo"))})
+    result = helper.cmd_up("demo", byo=False, profile_text=MINIMAL)
+    assert result["status"] == "error" and "10.0.2.7 (a machine connected to this host)" in result["message"]
+    assert host.stopped() and host.left_behind() == []
+
+
+def test_up_ignores_connections_left_over_from_the_last_tunnel(host, monkeypatch, tmp_path):
+    # A machine of the VPN's was connected to this host through the last tunnel. Its socket outlives the tunnel, on an
+    # address this host no longer has; kept out of the new tunnel, that machine would be unreachable.
+    connections(monkeypatch, tmp_path, ("10.1.0.34", 22, "10.0.9.9", 50022), ("10.1.0.34", 22, CLIENT, 50023), ("10.0.0.66", 22, CLIENT, 50024))
+    host.states = [ABSENT, CONNECTED]
+    result = helper.cmd_up("demo", byo=False, profile_text=MINIMAL)
+    # CLIENT has such a leftover too, listed first, and a live connection: that one counts.
+    assert result["status"] == "connected" and result["protected"] == ["169.254.169.254", "10.0.0.1", CLIENT]
 
 
 def test_up_takes_the_tunnel_down_when_the_vpn_pool_is_the_hosts_network_and_its_route_cannot_be_moved(host):
