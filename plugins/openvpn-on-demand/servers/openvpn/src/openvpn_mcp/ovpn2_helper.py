@@ -24,9 +24,11 @@ This file is the trust boundary when sudoers allows only this helper, so everyth
   redirect-gateway, DNS or IPv6 option reaches OpenVPN however it is spelled. The one thing the server still decides is
   the tunnel's own address: its route is moved below the host's own routes, a network it would carve out of one the host
   is attached to is refused, and IPv6 is switched off on the device (a router advertisement sent down the tunnel later
-  would otherwise hand the host an IPv6 default route). After that the routes to this host's gateway, DNS servers and
-  metadata address are checked against how they looked before; a tunnel that changed any of them is torn down. On a
-  machine reached only over the network that is the difference between a failed connect and a lost machine.
+  would otherwise hand the host an IPv6 default route). A machine that is connected to this host — the one it is managed
+  from over SSH — is left out of a pushed prefix that covers it. After that the routes to these machines and to this
+  host's gateway, DNS servers and metadata address are checked against how they looked before; a tunnel that changed any
+  of them is torn down. On a machine reached only over the network that is the difference between a failed connect and a
+  lost machine.
 - DNS is left alone: OpenVPN 2.6 does nothing with pushed DNS unless a script is configured, and none is.
 - A tunnel never reconnects by itself and never outlives its idle or lifetime limit, so one orphaned by a crash goes away.
 - Connect is commit-confirm: a systemd timer that stops the tunnel is armed before it starts and cancelled only once the
@@ -85,8 +87,9 @@ INACTIVE_SECS = 3600
 INACTIVE_BYTES = 8192
 MAX_LIFETIME_SECS = 12 * 3600
 # Above any metric a distribution gives its own routes (Amazon Linux: 512, NetworkManager: 100-600), so on an equal
-# prefix the host's existing route wins over the tunnel's. Every IPv4 route on a tunnel device carries it: the pushed
-# ones, and the one the kernel makes for the tunnel's own address (created at metric 0, which outranks them all).
+# prefix the host's existing route wins over the tunnel's. No IPv4 route on a tunnel device has a lower one: the pushed
+# ones carry it, and so does the one the kernel makes for the tunnel's own address (created at metric 0, which outranks
+# them all); the pieces of a prefix split around a connected machine have a higher one (`install_routes`).
 ROUTE_METRIC = 5000
 DEVICE_PREFIX = "ovod"
 # Per-device IPv6 switches; absent on a host booted without IPv6.
@@ -95,6 +98,10 @@ IPV6_CONF = Path("/proc/sys/net/ipv6/conf")
 RESOLV_CONFS = (Path("/etc/resolv.conf"), Path("/run/systemd/resolve/resolv.conf"))
 # Cloud metadata endpoint (EC2, GCE, Azure, OpenStack): an instance that loses its route to it loses its credentials.
 METADATA_ADDRESS = "169.254.169.254"
+PROC_TCP = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
+PORT_RANGE = Path("/proc/sys/net/ipv4/ip_local_port_range")
+# How many addresses to leave out of one pushed prefix; with more, the prefix is left out. One in a /16 takes 16 routes.
+MAX_AROUND = 20
 
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
 
@@ -704,6 +711,45 @@ def protected_addresses() -> list[str]:
     return keep
 
 
+def _socket_address(field: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
+    """An address:port field of /proc/net/tcp or tcp6: each 32 bits of the address are printed as a number in this
+    machine's own byte order."""
+    words, _, port = field.rpartition(":")
+    ip = ipaddress.ip_address(b"".join(int(words[i : i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(words), 8)))
+    return getattr(ip, "ipv4_mapped", None) or ip, int(port, 16)
+
+
+def connected_clients() -> list[tuple[str, str]]:
+    """(remote, local) IPv4 address of the TCP connections that private addresses have open to this host, collected before
+    the tunnel exists: the SSH session it is managed through is among them. Only connections made to this host. One it made
+    itself may be left over from the last tunnel, to the very machine the VPN is for; its local port is one the kernel
+    picked, from the range it keeps for that, and nothing listens there. Public addresses don't matter, no route of the
+    tunnel covers one."""
+    rows: list[list[str]] = []
+    for path in PROC_TCP:
+        try:
+            rows += [line.split()[1:4] for line in path.read_text(encoding="ascii").splitlines()[1:]]
+        except FileNotFoundError:
+            continue  # tcp6, on a host booted without IPv6
+    listening = {_socket_address(local)[1] for local, _, state in rows if state == "0A"}
+    low, high = map(int, PORT_RANGE.read_text(encoding="ascii").split())
+    found: list[tuple[str, str]] = []
+    for local, remote, state in rows:
+        if state != "01":
+            continue
+        own, port = _socket_address(local)
+        client = _socket_address(remote)[0]
+        inbound = port in listening or not low <= port <= high
+        if inbound and _is_private(ipaddress.ip_network(client)) and (str(client), str(own)) not in found:
+            found.append((str(client), str(own)))
+    return found
+
+
+def _role(own: str) -> str:
+    """What a baseline entry stands for, told by the address of this host's it is looked up from (`_up_locked`)."""
+    return "a machine connected to this host" if own else "this host's gateway, DNS server or metadata address"
+
+
 def host_networks() -> list[ipaddress.IPv4Network]:
     """The IPv4 networks this host is directly attached to (the subnets of its own interfaces), collected before the
     tunnel exists. Addresses in them are the host's neighbours: no tunnel gets to carve a piece out of one. Devices of
@@ -760,9 +806,11 @@ def pushed_routes(log: list[str]) -> tuple[list[str], list[str], bool]:
     return wanted, skipped, complete
 
 
-def route_to(addr: str) -> tuple[str, str, str] | None:
-    """How the kernel would send a packet to ``addr`` right now: (type, gateway, device), or None for "no route"."""
-    lookup = _run(["ip", "-j", "route", "get", addr])
+def route_to(addr: str, source: str = "") -> tuple[str, str, str] | None:
+    """How the kernel would send a packet to ``addr`` right now: (type, gateway, device), or None for "no route". With
+    ``source``, a packet from that address of this host's: an `ip rule` can send it elsewhere, and there is no route from
+    an address the host no longer has."""
+    lookup = _run(["ip", "-j", "route", "get", addr, *(["from", source] if source else [])])
     if lookup.returncode != 0:
         return None
     got = (json.loads(lookup.stdout or "null") or [{}])[0]
@@ -799,11 +847,26 @@ def demote_connected_routes(device: str) -> None:
             _run(["ip", "addr", "change", *spec, "dev", device, "metric", str(ROUTE_METRIC)])
 
 
-def install_routes(device: str, wanted: list[str], baseline: dict[str, tuple[str, str, str] | None], local_nets: Sequence[ipaddress.IPv4Network] = ()) -> list[str]:
+def _around(net: ipaddress.IPv4Network, addrs: list[str]) -> list[str]:
+    """``net`` without ``addrs``, as the fewest prefixes that cover the rest."""
+    pieces = [net]
+    for addr in addrs:
+        hole = ipaddress.IPv4Network(addr)
+        pieces = [part for piece in pieces for part in (piece.address_exclude(hole) if hole.subnet_of(piece) else [piece])]
+    return [str(piece) for piece in sorted(pieces)]
+
+
+def install_routes(device: str, wanted: list[str], baseline: dict[tuple[str, str], tuple[str, str, str] | None], local_nets: Sequence[ipaddress.IPv4Network] = ()) -> list[str]:
     """Add each prefix on the tunnel device; returns the ones left out, with the reason. A prefix inside a network this
-    host is attached to is not added, and one that changes how a protected address is reached is taken out again at once."""
+    host is attached to is not added, and one that changes how a protected address is reached is taken out again at once.
+    Where the only addresses it takes over are machines connected to this host, it is added again in pieces around them."""
     skipped = []
-    for prefix in wanted:
+    installed: list[str] = []
+    queue = [(prefix, ROUTE_METRIC) for prefix in wanted]
+    while queue:
+        prefix, metric = queue.pop(0)
+        if prefix in installed:
+            continue  # a piece of two pushed prefixes that overlap
         net = ipaddress.IPv4Network(prefix)
         own = next((str(local) for local in local_nets if net.subnet_of(local)), "")
         if own:
@@ -811,38 +874,63 @@ def install_routes(device: str, wanted: list[str], baseline: dict[str, tuple[str
             continue
         # append, not add: a second tunnel to the same VPN pushes the same prefix, and `add` would refuse it ("File
         # exists") — leaving that tunnel without the route once the first one closes.
-        added = _run(["ip", "route", "append", prefix, "dev", device, "metric", str(ROUTE_METRIC)])
+        added = _run(["ip", "route", "append", prefix, "dev", device, "metric", str(metric)])
         if added.returncode != 0:
             skipped.append(f"{prefix}: {added.stderr.strip() or 'ip route append failed'}")
             continue
-        for addr, before in baseline.items():
-            if ipaddress.ip_address(addr) in net and route_to(addr) != before:
-                _run(["ip", "route", "del", prefix, "dev", device, "metric", str(ROUTE_METRIC)])
-                skipped.append(f"{prefix}: it would take over {addr} (this host's gateway, DNS server or metadata address)")
-                break
+        taken: list[str] = []
+        for (addr, own_addr), before in baseline.items():
+            if addr not in taken and ipaddress.ip_address(addr) in net and route_to(addr, own_addr) != before:
+                taken.append(addr)
+                if not own_addr or len(taken) > MAX_AROUND:
+                    break
+        if not taken:
+            installed.append(prefix)
+            continue
+        _run(["ip", "route", "del", prefix, "dev", device, "metric", str(metric)])
+        if (taken[-1], "") in baseline:
+            skipped.append(f"{prefix}: it would take over {taken[-1]} (this host's gateway, DNS server or metadata address)")
+            continue
+        if len(taken) > MAX_AROUND:
+            skipped.append(f"{prefix}: more than {MAX_AROUND} machines in it have a connection open to this host that the tunnel would have cut, too many to route around")
+            continue
+        skipped += [f"{addr}/32: left out of {prefix}, because it has a connection open to this host that the tunnel would have cut" for addr in taken]
+        # Only around the addresses it did take over: one that keeps its route has a longer one of the host's own, and
+        # pieces cut around it could be longer than that.
+        # The wider the prefix, the higher their metric: whole, it lost to a longer one another VPN pushes, and a piece
+        # of it may be just as long. After the pushed prefixes, so that one of those is never taken for a piece.
+        queue += [(piece, ROUTE_METRIC + 32 - net.prefixlen) for piece in _around(net, taken)]
     return skipped
 
 
 def shadowed_routes(device: str, prefixes: list[str]) -> list[str]:
     """Of the tunnel's routes, the ones the kernel does not use for now: an older route for the very same prefix (another
-    tunnel's, or one of the host's own) comes first and keeps the traffic. Nothing is wrong with that — but a tunnel
-    reported as carrying a prefix whose packets leave elsewhere is a riddle for whoever uses it, so it is said."""
+    tunnel's, or one of the host's own) comes first and keeps the traffic. Also the ones it uses only in part, because
+    another on-demand tunnel has longer routes inside them. Nothing is wrong with that — but a tunnel reported as carrying
+    a prefix whose packets leave elsewhere is a riddle for whoever uses it, so it is said."""
     notes = []
     for prefix in prefixes:
         listed = _json_cmd(["ip", "-j", "-4", "route", "show", "exact", prefix]) or []
         first = str(listed[0].get("dev", "")) if listed else device
         if first != device:
             notes.append(f"{prefix}: {first} already has a route for it and keeps that traffic until its route is gone")
+            continue
+        # Another tunnel's pieces (`install_routes`) are longer than the prefix they came from, and may be than this one.
+        inside = _json_cmd(["ip", "-j", "-4", "route", "show", "root", prefix]) or []
+        longer = {str(route.get("dev", "")) for route in inside if ipaddress.ip_network(route["dst"]) != ipaddress.ip_network(prefix)}
+        for other in sorted(dev for dev in longer if dev.startswith(DEVICE_PREFIX) and dev != device):
+            notes.append(f"{prefix}: {other} has routes for parts of it and keeps the traffic for those until they are gone")
     return notes
 
 
-def tunnel_violations(device: str, baseline: dict[str, tuple[str, str, str] | None], local_nets: Sequence[ipaddress.IPv4Network] = ()) -> tuple[list[str], list[str]]:
+def tunnel_violations(device: str, baseline: dict[tuple[str, str], tuple[str, str, str] | None], local_nets: Sequence[ipaddress.IPv4Network] = ()) -> tuple[list[str], list[str]]:
     """(what is wrong with the tunnel as it stands, the IPv4 routes on its device). The address the server handed out is
     the one thing it still controls here, so it is checked: private, not one of the protected addresses, and no route on
     the device that is outside the private ranges, could outrank the host's own routes, or takes a piece out of a
     network the host is attached to. Then every protected address must be reached exactly as before."""
     problems: list[str] = []
     routes: list[str] = []
+    roles = {addr: _role(own_addr) for addr, own_addr in baseline}
     has_ipv4 = False
     for link in _json_cmd(["ip", "-j", "addr", "show", "dev", device]) or []:
         for info in link.get("addr_info", []):
@@ -857,8 +945,8 @@ def tunnel_violations(device: str, baseline: dict[str, tuple[str, str, str] | No
                     problems.append(f"IPv6 address {ip} on the tunnel (IPv6 over the tunnel is not supported by this backend)")
             elif not _is_private(ipaddress.ip_network(f"{ip}/32")):
                 problems.append(f"the VPN gave the tunnel the address {ip}, which is not a private address")
-            elif local in baseline:
-                problems.append(f"the VPN gave the tunnel the address {ip}, which is this host's gateway, DNS server or metadata address")
+            elif local in roles:
+                problems.append(f"the VPN gave the tunnel the address {ip}, which is {roles[local]}")
             else:
                 has_ipv4 = True
     if not has_ipv4 and not problems:
@@ -892,10 +980,10 @@ def tunnel_violations(device: str, baseline: dict[str, tuple[str, str, str] | No
             continue
         if not (net6.is_link_local or net6.is_multicast):
             problems.append(f"IPv6 route {net6} (IPv6 over the tunnel is not supported by this backend)")
-    for addr, before in baseline.items():
-        now = route_to(addr)
+    for (addr, own_addr), before in baseline.items():
+        now = route_to(addr, own_addr)
         if now != before:
-            problems.append(f"{addr} (this host's gateway, DNS server or metadata address) is reached differently with the tunnel up: {_how(before)} before, {_how(now)} now")
+            problems.append(f"{addr} ({roles[addr]}) is reached differently with the tunnel up: {_how(before)} before, {_how(now)} now")
     return problems, routes
 
 
@@ -982,7 +1070,7 @@ def _fail_started(name: str, message: str, *, with_log: bool = True, invocation:
     return {"status": "error", "name": name, "message": message}
 
 
-def _confirm(name: str, baseline: dict[str, tuple[str, str, str] | None], local_nets: list[ipaddress.IPv4Network], dropped: list[str], since: float) -> dict[str, Any]:
+def _confirm(name: str, baseline: dict[tuple[str, str], tuple[str, str, str] | None], local_nets: list[ipaddress.IPv4Network], dropped: list[str], since: float) -> dict[str, Any]:
     """Everything between "the unit was started" and "the tunnel is usable": wait for OpenVPN, add the routes, check."""
     unit = unit_name(name)
     device = device_name(name)
@@ -1067,7 +1155,7 @@ def _confirm(name: str, baseline: dict[str, tuple[str, str, str] | None], local_
         "routes": routes,
         "skipped_routes": skipped,
         "shadowed_routes": shadowed,
-        "protected": list(baseline),
+        "protected": list(dict.fromkeys(addr for addr, _ in baseline)),
         "dropped_directives": dropped,
     }
 
@@ -1130,7 +1218,13 @@ def _up_locked(name: str, unit: str, sanitized: str, dropped: list[str]) -> dict
         state = describe(name, props)["state"]
         return {"status": "exists", "name": name, "state": state, "message": f"unit {unit} already exists ({state}); stop it with `sudo systemctl stop {unit}`, then retry"}
     # How this host reaches what it must not lose, and which networks it sits in, before any tunnel exists.
-    baseline = {addr: route_to(addr) for addr in protected_addresses()}
+    # Keyed by the address and the address of this host's it is looked up from: "" is whichever the kernel picks, and a
+    # connected machine is looked up from each address it is connected to, since an `ip rule` can treat them differently.
+    baseline = {(addr, ""): route_to(addr) for addr in protected_addresses()}
+    for addr, own in connected_clients():
+        # No route: a connection left over from the last tunnel, on the address this host had there.
+        if (addr, "") not in baseline and (route := route_to(addr, own)):
+            baseline[addr, own] = route
     local_nets = host_networks()
     since = time.time() - 1  # what this unit name logged before now belongs to earlier tunnels
     config = profile_path(name)

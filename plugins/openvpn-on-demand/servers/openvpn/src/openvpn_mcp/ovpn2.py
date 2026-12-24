@@ -118,11 +118,11 @@ def import_hint(name: str) -> str:
 def connect_notes(result: dict[str, Any]) -> list[str]:
     notes = [f"Routes through the tunnel: {', '.join(result.get('routes') or []) or 'none'}."]
     if result.get("skipped_routes"):
-        notes.append(f"Routes the VPN pushed that were not installed: {'; '.join(result['skipped_routes'])}. This backend only carries private ranges.")
+        notes.append(f"Parts of what the VPN pushed that were not installed: {'; '.join(result['skipped_routes'])}.")
     if result.get("runs_as") == "root":
         notes.append("OpenVPN keeps running as root for this tunnel: there is no `openvpn` account to drop to (`sudo adduser --system --group openvpn` creates one).")
     if result.get("shadowed_routes"):
-        notes.append(f"Routes the tunnel has but this host does not use for now: {'; '.join(result['shadowed_routes'])}.")
+        notes.append(f"Routes of this tunnel whose traffic goes elsewhere for now, wholly or in part: {'; '.join(result['shadowed_routes'])}.")
     notes.append("DNS is left alone on this backend: DNS servers and domains pushed by the VPN or set in the profile are ignored, and names resolve as they did before.")
     notes.append(
         f"The tunnel closes itself after {helper.INACTIVE_SECS // 60} min with next to no traffic, after {helper.MAX_LIFETIME_SECS // 3600} h in total, "

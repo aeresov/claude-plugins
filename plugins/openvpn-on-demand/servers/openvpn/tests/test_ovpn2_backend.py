@@ -238,7 +238,7 @@ def test_connect_says_which_pushed_routes_were_left_out(server, fake, ovpn_file)
     result = server.vpn_connect_ephemeral(ovpn_path=str(ovpn_file), session_id="task-1")
     assert result.status == "connected"
     assert any("not installed: 8.8.8.0/24: outside the private ranges" in note for note in result.notes)
-    assert not any("does not use for now" in note for note in result.notes) and not any("as root" in note for note in result.notes)
+    assert not any("goes elsewhere for now" in note for note in result.notes) and not any("as root" in note for note in result.notes)
     fake.up_result = {**UP_OK, "runs_as": "root"}
     again = server.vpn_connect_ephemeral(ovpn_path=str(ovpn_file), session_id="task-2")
     assert any("keeps running as root" in note and "adduser --system --group openvpn" in note for note in again.notes)
@@ -249,7 +249,7 @@ def test_connect_says_which_routes_another_route_keeps_from_the_tunnel(server, f
     fake.up_result = {**UP_OK, "shadowed_routes": ["10.77.0.0/16: ovod0123456789 already has a route for it and keeps that traffic until its route is gone"]}
     result = server.vpn_connect_ephemeral(ovpn_path=str(ovpn_file), session_id="task-1")
     assert result.status == "connected"
-    assert any("does not use for now: 10.77.0.0/16: ovod0123456789 already has a route for it" in note for note in result.notes)
+    assert any("goes elsewhere for now, wholly or in part: 10.77.0.0/16: ovod0123456789 already has a route for it" in note for note in result.notes)
 
 
 def test_byo_connect_reads_nothing_itself(server, fake):
