@@ -1,6 +1,6 @@
 # Example `.claude/mysql-client.local.md`
 
-Drop this at `.claude/mysql-client.local.md` in the project root and add `.claude/*.local.md` to `.gitignore`. `mysql-client-setup` writes the same shape interactively.
+Drop this at `.claude/mysql-client.local.md` in the project root and add `.claude/*.local.md` to `.gitignore`. `mysql-client-setup` writes the same shape interactively. The skill also finds the file from a subfolder of the repository and from its git worktrees ([where it looks](#where-the-file-is-looked-for)).
 
 One frontmatter field — `connection_cmd` — a shell command whose **stdout is a `mysql://` (or `mariadb://`) URL**. The plugin runs the command, pipes the URL through its bundled converter (`scripts/mysql-url-to-cnf/`), and feeds the resulting option file to `mysql --defaults-file`. You never write that file yourself.
 
@@ -102,15 +102,26 @@ MySQL's and MariaDB's clients spell the TLS setting differently, and each stops 
 
 URLs are assumed **percent-encoded** per the database-URL convention. The converter tolerates a raw `@` / `:` / `/` in a non-encoded password, but a literal `%` followed by two hex digits would be mis-decoded — percent-encode the password at the source if it can contain `%`.
 
+## Where the file is looked for
+
+1. The current folder, then its parents up to the top of the checkout. The nearest file wins, so a folder of a monorepo can have its own.
+2. In a git worktree without one: the same folders of the repository's main checkout. git doesn't copy ignored files into a worktree, so one file in the main checkout serves them all; a worktree that needs another database gets a file of its own.
+
+Nothing outside the repository is searched, because the file holds a command that gets run. Without git, outside a repository, or in a repository git refuses because it belongs to another user, only the current folder counts. A worktree of a bare repository has no main checkout to fall back on, so step 1 is all there is: put the file at the top of the worktree.
+
+`connection_cmd` runs in the folder that holds the `.claude/` folder with this file, also when the assistant works somewhere else. So a relative path or a `make` target always means the same thing, and it can read files git ignores, such as `.env`.
+
 ## Gitignore
 
 ```gitignore
 .claude/*.local.md
 ```
 
+It belongs in the `.gitignore` of the folder that holds the `.claude/` folder: this line covers only that folder. In a monorepo, `**/.claude/*.local.md` in the top `.gitignore` covers every subfolder.
+
 ## Security envelope
 
 - `connection_cmd`'s stdout — the URL, password and all — is piped straight into the converter and on into a mode-600 file at a unique path created by `mktemp`: `${XDG_RUNTIME_DIR:-$HOME/.cache}/mysql-client/client.XXXXXXXX.cnf`, in a directory only you can read. It **never enters the conversation transcript**.
 - The file is deleted at the end of every turn. An interrupted turn can leave it behind; remove only that retained path. Future turns create new unique files and do not overwrite or clean up the orphan.
-- `connection_cmd` runs in your shell with your env — write it as carefully as any other credential-handling shell.
+- `connection_cmd` runs in your shell with your env, in the settings file's project folder — write it as carefully as any other credential-handling shell.
 - Stderr from `connection_cmd` and the converter may be shown; neither echoes the URL or password.

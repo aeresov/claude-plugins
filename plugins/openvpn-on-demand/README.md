@@ -51,11 +51,15 @@ Both backends need [`uv`](https://docs.astral.sh/uv/) on `PATH` (it runs the MCP
 
 `/openvpn-on-demand:doctor` says which backend the host has and checks all of this except the Python version (on the OpenVPN 2 backend: the OpenVPN version, that `systemd-run` is there, and that sudo allows the helper; a host whose journald drops unit output only shows at the first connect, which then fails with a message saying so). With the tunnel up, `/openvpn-on-demand:doctor <private-hostname>` also compares what programs and systemd-resolved get for that host.
 
+## Settings file
+
+`.claude/openvpn-on-demand.local.md` in the project. The skill also finds it from a subfolder of the repository and from a git worktree, which doesn't get gitignored files and so uses the main checkout's. Its commands run in the folder the file belongs to. The order in detail: [`example-local-settings.md`](skills/vpn-on-demand/references/example-local-settings.md#where-the-file-is-looked-for).
+
 ## Modes
 
 Set exactly one in `.claude/openvpn-on-demand.local.md` (both or neither is an error; the skill then skips the VPN):
 
-- **BYO** — `profile_name` names a profile you imported with `openvpn3 config-import --persistent` (openvpn2: the file `/etc/openvpn/client/<profile_name>.conf`; the rest of this paragraph is openvpn3 only). Before each start the plugin writes the `dns-scope=tunnel` baseline and any `config_overrides` into that profile, so they also apply to your own `openvpn3 session-start`. Removing a key from `config_overrides` doesn't remove it from the profile: run `openvpn3 config-manage --config <profile_name> --unset-override <key>` (`openvpn3 config-manage --config <profile_name> --show` lists what's set).
+- **BYO** — `profile_name` names a profile you imported with `openvpn3 config-import --persistent` (openvpn2: the file `/etc/openvpn/client/<profile_name>.conf`; the rest of this paragraph is openvpn3 only). Before each start the plugin writes the `dns-scope=tunnel` baseline and any `config_overrides` into that profile, so they also apply to your own `openvpn3 session-start`. Removing a key from `config_overrides` doesn't remove it from the profile: run `openvpn3 config-manage --config <profile_name> --unset-override <key>` (`openvpn3 config-manage --config <profile_name> --show` lists what's set). The name must belong to one profile only: openvpn3 keeps the old profile when you import another under the same name, and the plugin then refuses to connect instead of guessing which VPN you mean.
 - **Ephemeral** — `ovpn_provision_cmd` prints the `.ovpn` body on **stdout**. Each VPN-gated turn the plugin runs it, writes the output to a mode-600 file in a private per-user directory, imports it single-use as `ovpn-od-<task-id>`, connects, and deletes the file.
 
 Commented templates: [`skills/vpn-on-demand/references/example-local-settings.md`](skills/vpn-on-demand/references/example-local-settings.md).
@@ -139,6 +143,7 @@ Used on hosts that have no openvpn3 at all and where `/usr/sbin/openvpn` exists 
 - **`no VPN backend found`** — install `openvpn3-client` and `python3-dbus`, or the distribution's `openvpn` 2.6 package, and ask again. Nothing needs restarting: the server looks for a client on every call until it has one.
 - **`openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported`** — an openvpn3 host whose Python modules don't load: install `python3-dbus` (`openvpn3-client` doesn't pull it in) and ask again. Installing `openvpn` doesn't help there: on a host with openvpn3 the server only uses OpenVPN 2 when `OPENVPN_OD_BACKEND=openvpn2` is set.
 - **`vpn_connect` says the config is unknown** — BYO: `openvpn3 config-import --name <profile_name> --persistent --config /path/to/file.ovpn` (openvpn2: `sudo install -m 600 -o root -g root /path/to/file.ovpn /etc/openvpn/client/<profile_name>.conf`).
+- **`2 openvpn3 profiles are named '…'`** — a profile was imported again without removing the old one. The message lists both with their import dates. `openvpn3 config-dump --path <path> | grep '^remote '` shows where one leads; then `openvpn3 config-remove --path <path>` the one you don't need, or `openvpn3 config-manage --path <path> --rename <new-name>`. To replace a profile without this, end its tunnel and run `openvpn3 config-remove --config <profile_name>` before the import. Up to 0.14.2 the plugin connected with one of them, picked by chance.
 - **`OpenVPN 2 backend: … sudo -n … refused`** — allow the helper: [OpenVPN 2 backend](#openvpn-2-backend).
 - **The server won't start after a system Python upgrade or downgrade** — the launcher rebuilds `servers/openvpn/.venv` when it no longer fits the host; if that fails, delete the directory.
 - **Tunnel up, but private names fail, resolve to `0.0.0.0`, or connections hang** — [below](#tunnel-up-but-private-names-dont-resolve).

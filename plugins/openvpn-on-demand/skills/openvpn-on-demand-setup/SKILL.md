@@ -3,7 +3,7 @@ name: openvpn-on-demand-setup
 description: "Configure openvpn-on-demand for this project — pick BYO vs ephemeral mode, write .claude/openvpn-on-demand.local.md, and add it to .gitignore. Read-only against the host; runs nothing privileged."
 ---
 
-Resolve `../..` from this SKILL.md's directory to the absolute plugin root. Substitute that path for `<plugin-root>` in the instructions and commands below; do not assume a plugin-root shell variable is set. Keep the working directory at the consuming project root.
+Resolve `../..` from this SKILL.md's directory to the absolute plugin root. Substitute that path for `<plugin-root>` in the instructions and commands below; do not assume a plugin-root shell variable is set. Stay in the folder the session is in: check 5 finds the project from there.
 
 In Codex, select `$openvpn-on-demand:openvpn-on-demand-setup` or `$openvpn-on-demand:openvpn-on-demand-doctor`. In Claude Code, the equivalent commands are `/openvpn-on-demand:setup` and `/openvpn-on-demand:doctor`.
 
@@ -21,7 +21,9 @@ Then run check 9 without a hostname — exactly `python3 "<plugin-root>/servers/
 Then run check 10: call the plugin's `vpn_status` tool once, as the checklist says. On FAIL print what the checklist gives for it (the remediation, or the tool's own message) but **don't stop**: the settings file is worth writing either way, and the same text goes in the summary. Passing checks 1–4 doesn't show this — a server that failed when the plugin was installed is not started again by fixing the host.
 
 ### 2. Existing settings file?
-Run check 5. If the file exists, Read it, show its frontmatter, and ask the user: *Keep as-is* / *Reconfigure (overwrite)* / *Abort*. Stop on Keep or Abort.
+Run check 5. If it finds a file, Read it, show its frontmatter, and ask the user: *Keep as-is* / *Reconfigure (overwrite)* / *Abort*. Stop on Keep or Abort. If the file isn't in the current folder, say where it is and what it covers: everything under its `project=` folder and, if that is in the main checkout, the same folder in every worktree. Then offer a fourth answer: *Separate file for this folder*.
+
+Settle where the file goes: overwriting → where it is. A separate file → the current folder. None yet → the `new=` folder check 5 printed, where every subfolder and worktree finds it. If that isn't the current folder, name it and let the user choose the current folder instead. `<project>` below is the folder chosen here.
 
 ### 3. Pick the mode
 Ask the user — "Which mode should this project use?":
@@ -30,7 +32,7 @@ Ask the user — "Which mode should this project use?":
 
 ### 4. Mode-specific question
 
-**BYO** → Ask for `profile_name` (openvpn3: the `--name` for `openvpn3 config-import`; openvpn2: the file name under `/etc/openvpn/client/`, without `.conf`). Run check 7; if the name isn't listed (openvpn2: always, it can't be checked without root), print check 7's remediation verbatim, noting it applies *after* this command writes the settings file. Don't import it yourself.
+**BYO** → Ask for `profile_name` (openvpn3: the `--name` for `openvpn3 config-import`; openvpn2: the file name under `/etc/openvpn/client/`, without `.conf`). Run check 7; if it fails (openvpn2: always, it can't be checked without root), print the remediation it gives for that case verbatim, noting it applies *after* this command writes the settings file. Don't import, remove or rename a profile yourself.
 
 **Ephemeral** → Ask for `ovpn_provision_cmd`, showing these shapes:
 
@@ -40,6 +42,7 @@ Ask the user — "Which mode should this project use?":
 - `make get_vpn_client_config OUTPUT=/dev/stdout`
 
 Stress: stdout must be the `.ovpn` body — not a path or status line.
+The command always runs in `<project>`, so relative paths and `make` targets are relative to that folder.
 Keep it task-agnostic; hard-coded per-task values lock the file to one task. The assistant adds them at call time from the project's AGENTS.md / CLAUDE.md — as arguments where the command takes them (`make … ENV=dev`), else as a leading assignment (`AWS_PROFILE=… vault read …`), never a leading `ENV=` (Claude Code refuses it in worktree-isolated sessions).
 
 ### 5. Optional fields
@@ -49,8 +52,8 @@ Ask which optional fields to configure (default none):
 - `post_disconnect_cmd` — shell command run after a fresh `vpn_disconnect` (not on `not_connected`). Non-fatal.
 - `config_overrides` — **openvpn3 only** (on the openvpn2 backend they are not applied; say so and don't offer it). openvpn3 `config-manage` overrides set before each tunnel start (hyphenated: `dns-scope`, `persist-tun`, `log-level`, …) on top of the `dns-scope=tunnel` baseline; override only for fully tunnel-routed DNS or other tweaks. In BYO mode, tell the user the baseline and these values persist in their profile (also for their own `openvpn3 session-start`) and that removing a key needs `openvpn3 config-manage --config <profile_name> --unset-override <key>`. If chosen, ask for the map.
 
-### 6. Write `.claude/openvpn-on-demand.local.md`
-Create the directory if needed. Use this template: the chosen mode's field uncommented, the other's commented out, each chosen optional uncommented with its value:
+### 6. Write `<project>/.claude/openvpn-on-demand.local.md`
+Create the directory if needed. If the client refuses to write there (a session confined to its worktree), use the top of this worktree instead (`git rev-parse --show-toplevel`), which is `<project>` from then on. Then the summary has to say: the file goes away with the worktree unless the user copies it to the main checkout; a file already in the main checkout is unchanged and still applies everywhere else; and the command now runs in the worktree, which has no gitignored files, so one that reads such a file by a relative path (`.env`, or a `make` target that loads it) needs the absolute path until the settings file is in the main checkout. Use this template: the chosen mode's field uncommented, the other's commented out, each chosen optional uncommented with its value:
 
 ```markdown
 ---
@@ -73,11 +76,11 @@ Which account this profile is for, how to rotate its credentials, who to ping wh
 ```
 
 ### 7. `.gitignore`
-Run check 8. If not covered and `.gitignore` has no such line, append `.claude/*.local.md` (create `.gitignore` if absent). If the line is already there, the file is tracked: print check 8's second FAIL text and change nothing. If covered, say so and change nothing.
+Run check 5 again, which now finds the file just written, then check 8. On `no`, append `.claude/*.local.md` to `<project>/.gitignore` (create it if absent) and run check 5 once more: it should say `yes` now. On `tracked`, append the line too if it is missing, and print check 8's text for `tracked`; the user has to untrack the file. On `yes`, say it is covered and change nothing. On `unknown`, append the line if it is missing.
 
 ### 8. Summary
 Print the path written, the mode, and what the user still owes:
-- BYO → openvpn3: the `config-import` line again if the profile isn't imported. openvpn2: the `sudo install … /etc/openvpn/client/<profile_name>.conf` line from check 7 (it could not be checked).
+- BYO → openvpn3: check 7's remediation again if it failed. openvpn2: the `sudo install … /etc/openvpn/client/<profile_name>.conf` line from check 7 (it could not be checked).
 - openvpn3 only: check 4 borderline / skipped → the netcfg note again.
 - Check 9 WARN / FAIL → its fix lines again, and say that until they're applied programs may not resolve private names even with the tunnel up.
 - Check 10 FAIL → what it printed again, and say that the VPN tools won't work in this session until that is fixed.

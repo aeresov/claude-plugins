@@ -166,7 +166,11 @@ class RecipeTests(unittest.TestCase):
     def recipe(self, plugin, skill, placeholder, command):
         text = (ROOT / "plugins" / plugin / "skills" / skill / "SKILL.md").read_text()
         block = next(block for block in re.findall(r"```bash\n(.*?)\n\s*```", text, re.S) if placeholder in block)
-        return textwrap.dedent(block).replace(placeholder, command).replace("<plugin-root>", str(ROOT / "plugins" / plugin))
+        self.project = self.directory / "it is a project"  # the folder whose .claude/ holds the settings file
+        self.project.mkdir(exist_ok=True)
+        filled = textwrap.dedent(block).replace(placeholder, command).replace("<plugin-root>", str(ROOT / "plugins" / plugin))
+        self.assertIn("<project>", filled)
+        return filled.replace("<project>", str(self.project))
 
     def run_recipe(self, recipe):
         return subprocess.run(["bash", "-c", recipe], cwd=self.directory, env=self.env, capture_output=True, text=True)
@@ -192,6 +196,39 @@ class RecipeTests(unittest.TestCase):
         result = self.run_recipe(self.mysql_recipe("printf '%s' 'not-a-url'"))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((self.directory / "mysql-client").iterdir()), [])
+
+    def test_mysql_command_runs_in_the_folder_of_its_settings_file(self):
+        # `make mysql-url` finds no Makefile in a subfolder, and files git ignores (.env) aren't in a worktree.
+        command = "echo note >&2; cat url.txt | tr -d '\\n'"
+        recipe = self.mysql_recipe(command)
+        (self.project / "url.txt").write_text("mysql://reader:test-password@db.example/demo\n")
+        result = self.run_recipe(recipe + "\npwd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, cwd = result.stdout.splitlines()
+        self.assertIn("host=db.example", Path(path.removeprefix("cnf=")).read_text())
+        self.assertEqual(cwd, os.path.realpath(self.directory), "the shell itself must stay where it was")
+        self.assertEqual(result.stderr, "")
+
+    def test_a_cd_that_prints_does_not_end_up_in_the_output(self):
+        # Claude Code loads the user's shell functions, and a `cd` that lists the folder is a popular one.
+        noisy = 'cd() { builtin cd "$@" && ls; }\n'
+        mysql = self.mysql_recipe("printf '%s' 'mysql://reader:pw@db.example/demo'")
+        (self.project / "listed").touch()
+        mysql = self.run_recipe(noisy + mysql)
+        self.assertEqual(mysql.returncode, 0, mysql.stderr)
+        vpn = self.recipe("openvpn-on-demand", "vpn-on-demand", "<provision-cmd>", "printf client")
+        vpn = self.run_recipe(noisy + vpn)
+        self.assertEqual(vpn.returncode, 0, vpn.stderr)
+        fields = dict(line.split("=", 1) for line in vpn.stdout.splitlines())
+        self.assertEqual(Path(fields["ovpn"]).read_text(), "client")
+
+    def test_mysql_command_does_not_run_elsewhere_when_that_folder_is_gone(self):
+        recipe = self.mysql_recipe("touch ran; printf '%s' 'mysql://reader:pw@h/d'")
+        self.project.rmdir()
+        result = self.run_recipe(recipe)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.project), result.stdout + result.stderr)
+        self.assertFalse((self.directory / "ran").exists())
 
     def test_gitlab_settings_probe_prints_key_names_and_never_a_value(self):
         checklist = (ROOT / "plugins/gitlab-client/setup-checklist.md").read_text()
@@ -244,6 +281,15 @@ class RecipeTests(unittest.TestCase):
         # Claude Code's built-in check refuses `rm` on a path built from shell variables unless a person approves it;
         # in an unattended session nobody can, and the whole provisioning call is denied. The recipe must not need one.
         self.assertNotRegex(recipe, r"\brm\b[^\n]*\$")
+
+    def test_vpn_command_runs_in_the_folder_of_its_settings_file(self):
+        recipe = self.recipe("openvpn-on-demand", "vpn-on-demand", "<provision-cmd>", "cat my.ovpn")
+        (self.project / "my.ovpn").write_text("test-vpn-config")
+        result = self.run_recipe(recipe + "\npwd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines()[:2])
+        self.assertEqual(Path(fields["ovpn"]).read_text(), "test-vpn-config")
+        self.assertEqual(result.stdout.splitlines()[2], os.path.realpath(self.directory), "the shell itself must stay where it was")
 
     def test_vpn_preserves_either_client_identity(self):
         recipe = self.recipe("openvpn-on-demand", "vpn-on-demand", "<provision-cmd>", "printf '%s' 'test-vpn-config'")

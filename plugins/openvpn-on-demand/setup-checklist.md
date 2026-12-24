@@ -2,7 +2,7 @@
 
 Read by `openvpn-on-demand-setup` and `openvpn-on-demand-doctor`: the single source for the 10 checks and their remediation text. `doctor` reports them; `setup` reports, then fixes the ones it owns. Kept at the plugin root so it isn't a slash command.
 
-All checks are read-only, need no `sudo`, and run from the project root. Checks 1–9 are shell commands; check 10 is one call of the plugin's read-only `vpn_status` tool.
+All checks are read-only, need no `sudo`, and run in the current folder, without changing to the project root first: check 5 looks further up itself. Checks 1–9 are shell commands; check 10 is one call of the plugin's read-only `vpn_status` tool.
 
 ## Two backends
 
@@ -56,8 +56,9 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
   Verify: `sudo openvpn3-admin netcfg-service --config-show` includes `Systemd-resolved in use: Yes`. Skip on non-systemd hosts (Alpine etc.); DNS over the tunnel there is out of scope."
 
 ### 5. Settings file present
-- Run: `test -f .claude/openvpn-on-demand.local.md` — PASS if it exists.
-- FAIL → "Not configured for this project. Run `openvpn-on-demand-setup`."
+- Run: `python3 "<plugin root>/servers/openvpn/src/openvpn_mcp/find_settings.py" openvpn-on-demand` — PASS if it prints `settings=`. It looks in the current folder and its parents up to the repository's top, then in the repository's main checkout if this is a git worktree. Checks 6–8 are about the file it names; `<project>` is the folder it prints as `project=`.
+- FAIL (it prints `none:`) → "Not configured for this project. Run `openvpn-on-demand-setup`."
+- FAIL (it prints neither) → it couldn't look. Show what it printed, and SKIP checks 6–8.
 
 ### 6. Settings file valid (only if check 5 passed)
 - Parse the YAML frontmatter — PASS if exactly one of `profile_name` / `ovpn_provision_cmd` is present and non-empty.
@@ -66,8 +67,15 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
 - Record the mode for the summary: `profile_name` → BYO, `ovpn_provision_cmd` → ephemeral.
 
 ### 7. BYO profile imported (only if check 6 passed AND mode is BYO)
-- **openvpn3** — Run: `openvpn3 configs-list` — PASS if the configured `profile_name` is listed.
-  - FAIL → "The openvpn3 config `<profile_name>` isn't imported. Import it once (the plugin never creates or removes BYO configs):
+- **openvpn3** — Run: `openvpn3 configs-list` — PASS if the configured `profile_name` is listed exactly once (the whole name, not the start of a longer one; `!!` in front of it marks a profile openvpn3 finds invalid).
+  - FAIL (listed more than once) → "Several openvpn3 profiles are named `<profile_name>`. openvpn3 keeps the old one when a new one is imported under the same name, and `vpn_connect` refuses the name, because nothing says which VPN is meant. See which is which, then remove or rename all but one:
+    ```bash
+    openvpn3 configs-list --verbose                                  # path and import date of each
+    openvpn3 config-dump --path <path> | grep '^remote '             # where it leads
+    openvpn3 config-remove --path <path>
+    openvpn3 config-manage --path <path> --rename <new-name>
+    ```"
+  - FAIL (not listed) → "The openvpn3 config `<profile_name>` isn't imported. Import it once (the plugin never creates or removes BYO configs):
     ```bash
     openvpn3 config-import --config /path/to/your.ovpn --name <profile_name> --persistent
     ```
@@ -79,9 +87,10 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
   The name may hold letters, digits, `_`, `.` and `-`. The profile must be non-interactive and pass the backend's allowlist (README, "OpenVPN 2 backend"): no scripts, plugins, log files or routes of its own.
 
 ### 8. `.gitignore` covers the settings file
-- Run: `git check-ignore -q .claude/openvpn-on-demand.local.md` — PASS on exit 0: any pattern that covers the file counts (a project that ignores all of `.claude/` passes too). Outside a git repository (exit 128), PASS if `.gitignore` has `.claude/*.local.md` or `.claude/openvpn-on-demand.local.md`.
-- FAIL (exit 1, and `.gitignore` has neither of those two lines) → "Add `.claude/*.local.md` to `.gitignore` — the settings file can hold internal hostnames and provisioning commands."
-- FAIL (exit 1 although `.gitignore` has one of those lines) → "`.gitignore` lists the settings file, but git already tracks it (or a later `!` line re-includes it), so it will be committed. Stop tracking it: `git rm --cached .claude/openvpn-on-demand.local.md` (the file stays on disk), then commit."
+- Use the `ignored=` line that check 5 printed: git's own answer for the file it found. SKIP if it found none.
+- PASS on `yes`: any pattern that reaches the file counts (a project that ignores all of `.claude/` passes too). On `unknown` (no git repository, or git didn't run), PASS if `<project>/.gitignore` has `.claude/*.local.md` or `.claude/openvpn-on-demand.local.md`.
+- FAIL on `no`, or on `unknown` without either line → "Add `.claude/*.local.md` to `<project>/.gitignore` — the settings file can hold internal hostnames and provisioning commands. The same line in a `.gitignore` further up doesn't cover it: git applies it only to the folder that `.gitignore` is in." If the line is already there, a later `!` line re-includes the file; say so instead.
+- FAIL on `tracked` → "git tracks the settings file, so it gets committed, whatever `.gitignore` says. Stop tracking it: in `<project>`, `git rm --cached .claude/openvpn-on-demand.local.md` (the file stays on disk), then commit. And add `.claude/*.local.md` to `<project>/.gitignore` if it isn't there."
 
 ### 9. Programs resolve private names (once per machine)
 - Run: `python3 "<plugin root>/servers/openvpn/src/openvpn_mcp/dnscheck.py" [<hostname>]` (`doctor` and `setup` give the full path). Pass a private hostname when one is known; with the tunnel up it adds a comparison of both lookup paths. Without one it only reads the resolver setup.

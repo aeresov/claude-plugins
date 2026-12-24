@@ -2,7 +2,7 @@
 
 Read by `mysql-client-setup` and `mysql-client-doctor`. Single source of truth for the 6 checks and their remediation text — `doctor` reports all of them, `setup` runs the static ones it owns (1, 2, 6) and writes the settings file. Lives at the plugin root (not under `commands/`) so it isn't itself a slash command.
 
-Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run the project's `connection_cmd` and open one short-lived `mysql` connection. Every check runs from the project root; none needs `sudo`.
+Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run the project's `connection_cmd` and open one short-lived `mysql` connection. Every check runs in the current folder, without changing to the project root first (check 2 looks further up itself); none needs `sudo`.
 
 ## Checks
 
@@ -14,9 +14,10 @@ Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run
 
 ### 2. Settings file present
 
-- Run: `test -f .claude/mysql-client.local.md`
-- PASS if it exists.
-- **Absent is not a failure.** Connection discovery via a settings file is optional — the plugin also works with a connection method passed inline each turn (a login-path name, a `--defaults-file` path, a full `mysql` command prefix). When absent, report the check as `n/a` and SKIP checks 3, 4, 5, and 6. Mention `mysql-client-setup` for users who want auto-discovery.
+- Run: `python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/find_settings.py" mysql-client`
+- PASS if it prints `settings=`. It looks in the current folder and its parents up to the repository's top, then in the repository's main checkout if this is a git worktree. Checks 3–6 are about the file it names; `<project>` is the folder it prints as `project=`.
+- **Absent is not a failure.** Connection discovery via a settings file is optional — the plugin also works with a connection method passed inline each turn (a login-path name, a `--defaults-file` path, a full `mysql` command prefix). When it prints `none:`, report the check as `n/a` and SKIP checks 3, 4, 5, and 6. Mention `mysql-client-setup` for users who want auto-discovery.
+- FAIL (it prints neither) → it couldn't look. Show what it printed, and SKIP checks 3–6.
 
 ### 3. Settings file valid (only if 2 passed)
 
@@ -33,7 +34,7 @@ Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run
   cnf=$(mktemp "$d/doctor.XXXXXXXX.cnf") || exit 1
   err="${cnf%.cnf}.err"
   set -o pipefail
-  if { <connection_cmd> 2>"$err" ; } | python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py" >"$cnf" 2>>"$err" && [ -s "$cnf" ]
+  if ( cd '<project>' >/dev/null && { <connection_cmd> ; } ) 2>"$err" | python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py" >"$cnf" 2>>"$err" && [ -s "$cnf" ]
   then rm -f "$err"; echo "cnf=$cnf"
   else cat "$err"; rm -f "$cnf" "$err"; false
   fi
@@ -56,6 +57,7 @@ Checks 1–3 and 6 are static and read-only. Checks 4–5 are **live**: they run
 
 ### 6. `.gitignore` covers the settings file (only if 2 passed)
 
-- Check the project's `.gitignore` for `.claude/*.local.md` (or an exact `.claude/mysql-client.local.md` entry).
-- PASS if covered.
-- FAIL → "Add `.claude/*.local.md` to `.gitignore` — the settings file names secret-store paths and shouldn't be committed."
+- Use the `ignored=` line that check 2 printed: git's own answer for the file it found. SKIP if it found none.
+- PASS on `yes`: any pattern that reaches the file counts (a project that ignores all of `.claude/` passes too). On `unknown` (no git repository, or git didn't run), PASS if `<project>/.gitignore` has `.claude/*.local.md` or `.claude/mysql-client.local.md`.
+- FAIL on `no`, or on `unknown` without either line → "Add `.claude/*.local.md` to `<project>/.gitignore` — the settings file names secret-store paths, or holds the URL itself, and shouldn't be committed. The same line in a `.gitignore` further up doesn't cover it: git applies it only to the folder that `.gitignore` is in." If the line is already there, a later `!` line re-includes the file; say so instead.
+- FAIL on `tracked` → "git tracks the settings file, so it gets committed, whatever `.gitignore` says. Stop tracking it: in `<project>`, `git rm --cached .claude/mysql-client.local.md` (the file stays on disk), then commit. If the file held a password, change that password: it stays in the history. And add `.claude/*.local.md` to `<project>/.gitignore` if it isn't there."

@@ -97,12 +97,22 @@ class FakeSession:
 @dataclass
 class FakeConfig:
     name: str = "demo"
+    path: str = "/net/openvpn/v3/configuration/abc"
+    properties: dict[str, Any] = field(default_factory=dict)
     raise_on_override: str | None = None
     raise_on_get_overrides: bool = False
     # What the profile currently holds (the daemon's `overrides` property); SetOverride updates it.
     overrides: dict[str, Any] = field(default_factory=dict)
     overrides_set: list[tuple[str, Any]] = field(default_factory=list)
     removed: bool = False
+
+    def GetPath(self) -> str:
+        return self.path
+
+    def GetProperty(self, key: str) -> Any:
+        if key not in self.properties:
+            raise FakeDBusException(f"no property {key!r}")
+        return self.properties[key]
 
     def SetOverride(self, name: str, value: Any) -> None:
         if self.raise_on_override == name:

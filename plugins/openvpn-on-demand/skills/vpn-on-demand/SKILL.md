@@ -27,7 +27,13 @@ Modes (exactly one in `.claude/openvpn-on-demand.local.md`):
 
 ## Preflight
 
-1. **Settings file present?** `test -f .claude/openvpn-on-demand.local.md`. If absent, **stop**: call no `vpn_*` tool, handle the request normally. If the user clearly wants the tunnel, point them at `openvpn-on-demand-setup`.
+1. **Settings file present?** `test -f .claude/openvpn-on-demand.local.md`: if it is there, `<project>` below is the current folder. If not, `test -d .git`: succeeds at the top of a main checkout, where there is nowhere else to look, so there is no file. Otherwise you may be in a subfolder or in a git worktree, which doesn't get gitignored files. Look further, once:
+   ```bash
+   python3 "<plugin-root>/servers/openvpn/src/openvpn_mcp/find_settings.py" openvpn-on-demand
+   ```
+   It searches the parent folders up to the repository's top, then the repository's main checkout. It prints `project=` (that is `<project>`) and `settings=` (the file to use; say in one line which one it is), or `none:`. If it prints neither, it couldn't look: say why, don't take that for "no file".
+
+   No file → **stop**: call no `vpn_*` tool, handle the request normally. If the user clearly wants the tunnel, point them at `openvpn-on-demand-setup`.
 2. **Mode valid?** Exactly one of `profile_name` / `ovpn_provision_cmd` must be present and non-empty in the YAML frontmatter. Otherwise tell the user, call no `vpn_*` tool, proceed without VPN; `openvpn-on-demand-setup` rewrites the file.
 3. **Tunnel DNS can reach systemd-resolved?** (Once per session, before the first connect; **openvpn3 backend only**.) Call `vpn_status()` first. If it answers `error`, **stop** and relay the message: it says what this host is missing ([Failure modes](#failure-modes)). If its `backend` is `openvpn2`, skip this step — that backend doesn't touch DNS. Otherwise `test -f /var/lib/openvpn3/netcfg.json` (no sudo). If absent, **stop** and tell the user to run, once per machine:
    ```bash
@@ -36,6 +42,8 @@ Modes (exactly one in `.claude/openvpn-on-demand.local.md`):
    sudo killall -INT openvpn3-service-netcfg
    ```
    Without it the tunnel comes up but systemd-resolved never gets the pushed DNS, so private names fail or resolve wrong. Programs must also *ask* systemd-resolved — the [DNS check](#dns-check) covers that. Skip on non-systemd hosts (Alpine etc.); DNS glue there is out of scope.
+
+**Run the file's commands in `<project>`**, wherever you are: `( cd '<project>' >/dev/null && <command> )`. They were written for that folder, and files git ignores, such as `.env`, exist only there. This goes for `ovpn_provision_cmd`, `post_connect_cmd` and `post_disconnect_cmd`.
 
 Optional frontmatter fields (both modes):
 
@@ -69,8 +77,8 @@ Unsure? Check the project's AGENTS.md / CLAUDE.md / README; if still unsure, ask
 ## BYO flow
 
 1. **Connect.** `vpn_connect(profile_name=<value>, overrides=<config_overrides or omitted>)`. Idempotent: `already_connected` means the session is up (overrides apply only at tunnel start, so they're skipped); one still connecting is waited for.
-2. **Config not imported** (error says "no openvpn3 config named" / "import it first") → **stop** and tell the user how to import it — openvpn3: `openvpn3 config-import --config /path/to/file.ovpn --name <profile_name> --persistent`; openvpn2: the `sudo install … /etc/openvpn/client/<profile_name>.conf` line the error carries. Never run a provisioning command in this mode.
-3. **Post-connect hook** — only on `connected`: run `post_connect_cmd` if set. Non-zero exit: surface it, don't tear down.
+2. **Config not imported** (error says "no openvpn3 config named" / "import it first") → **stop** and tell the user how to import it — openvpn3: `openvpn3 config-import --config /path/to/file.ovpn --name <profile_name> --persistent`; openvpn2: the `sudo install … /etc/openvpn/client/<profile_name>.conf` line the error carries. Never run a provisioning command in this mode. **Several profiles with that name** (openvpn3; "2 openvpn3 profiles are named …") → **stop** and relay the message; see [Failure modes](#failure-modes).
+3. **Post-connect hook** — only on `connected`: run `post_connect_cmd` if set, in `<project>`. Non-zero exit: surface it, don't tear down.
 4. **[DNS check](#dns-check)** — on `connected` and `already_connected`, per private host.
 5. **Run the user's command.** Connect once per VPN-needing block; reuse the tunnel for later VPN-gated commands and don't disconnect between them.
 6. **Disconnect at task end — only a tunnel you opened**: one of your own `vpn_connect` calls in this conversation, for this task or an earlier one, returned `connected` and you haven't disconnected it since (a later `already_connected` changes nothing). `vpn_disconnect(profile_name=<value>)`. Idempotent. If they only ever returned `already_connected`, the user or another session opened the tunnel and may still be using it, and `vpn_disconnect` would cut them off. Leave it up and say so in your final message. Disconnect it only when the user asks.
@@ -89,7 +97,7 @@ Profile name `N = "ovpn-od-" + task_id`. Use the host's session/thread identifie
       if [ -z "$task_id" ]; then task_id=$(python3 -c 'import uuid; print(uuid.uuid4())') || exit 1; fi
       case "$task_id" in *[!a-zA-Z0-9_-]*) echo 'Invalid VPN task identifier' >&2; exit 1 ;; esac
       ovpn="$d/$task_id.ovpn"
-      if { <provision-cmd> ; } > "$ovpn" && [ -s "$ovpn" ]
+      if ( cd '<project>' >/dev/null && { <provision-cmd> ; } ) > "$ovpn" && [ -s "$ovpn" ]
       then printf 'task_id=%s\novpn=%s\n' "$task_id" "$ovpn"
       else : > "$ovpn"; printf 'provisioning failed; emptied ovpn=%s\n' "$ovpn" >&2; false
       fi
@@ -143,7 +151,9 @@ Mode, session-ID and provisioning failures: see [Preflight](#preflight) and [Eph
 - **`"no VPN backend found ..."`** (any tool). Neither client is usable: the user installs `openvpn3-client` + `python3-dbus`, or the distribution's `openvpn` 2.6 package (`sudo dnf install openvpn` on Amazon Linux 2023). Then call the tool again — the server looks for a client on every call until it has one, so nothing needs restarting. `openvpn-on-demand-doctor` says which is missing.
 - **`"openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported ..."`** (any tool). An openvpn3 host whose Python modules don't load: the user installs `python3-dbus` (`openvpn3-client` doesn't pull it in), then call the tool again; `openvpn-on-demand-doctor` check 2 confirms. Installing `openvpn` does not help there — on a host with openvpn3 the server uses OpenVPN 2 only when `OPENVPN_OD_BACKEND=openvpn2` is set.
 - **`"OPENVPN_OD_BACKEND=… is not a backend ..."` / `"... was asked for, but that backend isn't usable ..."`** (any tool). The variable forces a backend this host can't give. It is read from the server's environment, so changing it takes a client restart; relay the message.
-- **`"Backend not ready ..."`** (openvpn3). The profile prompts for credentials; the server is non-interactive. Profiles need `auth-user-pass` inlined; encrypted PKCS#12 isn't supported. BYO: re-import a fixed profile. Ephemeral: fix `ovpn_provision_cmd`'s output.
+- **`"Backend not ready ..."`** (openvpn3). The profile prompts for credentials; the server is non-interactive. Profiles need `auth-user-pass` inlined; encrypted PKCS#12 isn't supported. BYO: the user removes the profile (`openvpn3 config-remove --config <profile_name>`), then imports the fixed one: an import under the same name keeps the old one as well. Ephemeral: fix `ovpn_provision_cmd`'s output.
+- **`"2 openvpn3 profiles are named '…'"`** (`vpn_connect`). openvpn3 keeps every profile imported under a name, and nothing says which one the project means, so the server connects to neither, also when a session with that name is already up. Relay the message: it lists each profile with its import date and the commands that show where it leads, remove it or rename it, and how to end a session that runs on one of them. Which one stays is the user's decision. Don't remove or rename a profile yourself, and don't take the newest one as a guess.
+- **`"A session named '…' is up, but it was started from another profile"`** (`vpn_connect`). The user replaced or renamed the profile while its tunnel was up, and the tunnel still runs on the old one. Relay the command that ends it, and retry once they have.
 - **`"A session for '<name>' exists but isn't connected ..."` / `"... its backend isn't answering ..."` / `"A tunnel for '<name>' exists but isn't connected ..."`.** The session predates the call and may be the user's own, so the server leaves it alone. Surface the message (it includes the command that clears it: `openvpn3 session-manage --disconnect --config <name>` or `--cleanup`; on openvpn2 `sudo systemctl stop <unit>`). Don't `vpn_disconnect` it unless the user says so.
 - **`"D-Bus error: ..."`.** openvpn3's services are unreachable or denied. It says nothing about whether a tunnel exists — not "not connected", not "config missing". Surface it; suggest `openvpn-on-demand-doctor`.
 - **`"OpenVPN 2 backend: ..."`.** The same for openvpn2: sudo, systemd or the helper didn't answer — it says nothing about whether a tunnel exists. If it mentions `sudo -n`, the user has to allow the helper (the message and `openvpn-on-demand-doctor` check 2 say how); never run `sudo` yourself to work around it.
