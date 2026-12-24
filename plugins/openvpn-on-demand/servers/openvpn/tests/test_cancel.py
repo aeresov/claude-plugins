@@ -197,20 +197,23 @@ def test_a_connect_cancelled_while_it_runs_closes_the_tunnel_it_opened(server, c
     assert closed == [(name, 1)]  # before the second connect, whose own tunnel stays
 
 
-def test_on_openvpn3_too(server, talk, wire_managers, monkeypatch):
-    connect, session = SlowConnect(None), FakeSession()
+def test_on_openvpn3_it_closes_its_own_session_only(server, talk, wire_managers, monkeypatch, capfd):
+    # Up to version 25, openvpn3 runs several sessions from one profile: here the user starts one by hand after pressing Esc.
+    connect, session, by_hand = SlowConnect(None), FakeSession(), FakeSession(path="/net/openvpn/v3/sessions/by-hand")
     monkeypatch.setattr(session, "Connect", lambda: connect("first"))
     monkeypatch.setattr(server, "_backend", lambda: "openvpn3")
-    wire_managers(config_mgr=FakeConfigManager(configs_by_name={"first": [FakeConfig(name="first")]}), session_mgr=FakeSessionManager(new_tunnel_session=session))
+    _, sessions = wire_managers(config_mgr=FakeConfigManager(configs_by_name={"first": [FakeConfig(name="first")]}), session_mgr=FakeSessionManager(new_tunnel_session=session))
 
     async def conversation(client: Client) -> None:
         await cancel_while_running(client, connect)
+        sessions.sessions_by_name["first"].append(by_hand)
         connect.release.set()
         await client.call(2, "vpn_status")
         assert await client.answer() == (2, "result")
 
     talk(conversation)
-    assert session.disconnect_calls == 1
+    assert (session.disconnect_calls, by_hand.disconnect_calls) == (1, 0)
+    assert "'first' was cancelled while it ran; its tunnel is closed again" in capfd.readouterr().err
 
 
 def test_a_client_that_hangs_up_while_a_connect_runs_leaves_no_tunnel(server, connect, closed, talk):
@@ -239,8 +242,17 @@ def test_a_cancelled_connect_leaves_a_tunnel_alone_that_was_up_before(server, co
     assert closed == []
 
 
-def test_a_tunnel_that_cannot_be_closed_is_named_in_the_log(server, connect, talk, monkeypatch, capfd):
-    monkeypatch.setattr(server, "_ovpn2_disconnect", lambda name: server.VpnError(profile_name=name, message="sudo refused"))
+@pytest.mark.parametrize(
+    ("outcome", "logged"),
+    [
+        ({"status": "disconnected", "session_cleared": True}, "closed again"),
+        ({"status": "disconnected", "session_cleared": False}, "still closing"),
+        ({"status": "error", "message": "sudo refused"}, "still up: sudo refused"),
+    ],
+)
+def test_the_log_says_what_became_of_the_tunnel(server, connect, talk, monkeypatch, capfd, outcome, logged):
+    answer = server.VpnError if outcome["status"] == "error" else server.VpnDisconnectedOk
+    monkeypatch.setattr(server, "_ovpn2_disconnect", lambda name: answer(profile_name=name, **outcome))
     connect.answer = opened(server, "first")
 
     async def conversation(client: Client) -> None:
@@ -250,8 +262,7 @@ def test_a_tunnel_that_cannot_be_closed_is_named_in_the_log(server, connect, tal
         assert await client.answer() == (2, "result")
 
     talk(conversation)
-    log = capfd.readouterr().err
-    assert "'first'" in log and "still up" in log and "sudo refused" in log
+    assert f"'first' was cancelled while it ran; its tunnel is {logged}\n" in capfd.readouterr().err
 
 
 def test_calls_run_one_at_a_time_in_the_order_they_came(connect, talk):

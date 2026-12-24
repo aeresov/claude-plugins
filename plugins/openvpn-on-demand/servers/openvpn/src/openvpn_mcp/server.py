@@ -147,7 +147,7 @@ def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
                 anyio.from_thread.check_cancelled()  # cancelled between getting the turn and this thread's start
                 result = fn(*args, **kwargs)
                 if isinstance(result, VpnConnectedOk):
-                    _close_if_cancelled(result.profile_name)
+                    _close_if_cancelled(result)
                 return result
 
             try:
@@ -163,15 +163,20 @@ def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     return register
 
 
-def _close_if_cancelled(profile_name: str) -> None:
+def _close_if_cancelled(opened: VpnConnectedOk) -> None:
     """Nobody gets the answer of a cancelled connect, so nobody would know that the tunnel it opened is theirs to close.
     That includes a client that hung up. Runs within the connect's turn: the next call must not find this tunnel."""
     try:
         anyio.from_thread.check_cancelled()
     except asyncio.CancelledError:
-        outcome = vpn_disconnect(profile_name)
-        state = f"still up: {outcome.message}" if isinstance(outcome, VpnError) else "closed again"
-        print(f"openvpn-mcp: the connect to {profile_name!r} was cancelled while it ran; its tunnel is {state}", file=sys.stderr)
+        match _disconnect(opened.profile_name, opened.session.path):
+            case VpnError(message=message):
+                state = f"still up: {message}"
+            case VpnDisconnectedOk(session_cleared=False):
+                state = "still closing"
+            case _:
+                state = "closed again"
+        print(f"openvpn-mcp: the connect to {opened.profile_name!r} was cancelled while it ran; its tunnel is {state}", file=sys.stderr)
 
 
 def _keep_cancellation_in_its_request() -> None:
@@ -401,13 +406,18 @@ def _cleanup_hint(profile_name: str, *, stale: bool = False) -> str:
     return f"disconnect it with `openvpn3 session-manage --disconnect --config {profile_name}`, then retry"
 
 
-def _wait_session_cleared(profile: str, timeout: float = _DISCONNECT_TIMEOUT_SECS) -> bool:
+def _sessions_to_close(profile: str, path: str | None) -> list:
+    """All sessions of `profile`, or just the one at `path`: up to version 25, openvpn3 runs several from one profile."""
+    return [sess for sess in _sessions_for(profile) if path is None or str(sess.GetPath()) == path]
+
+
+def _wait_session_cleared(profile: str, timeout: float = _DISCONNECT_TIMEOUT_SECS, path: str | None = None) -> bool:
     """Poll until `profile`'s session is gone or `timeout` hits; result feeds `VpnDisconnectedOk.session_cleared`.
     A failed lookup proves nothing, so it counts as "not cleared yet" rather than as an empty result."""
     deadline = time.monotonic() + timeout
     while True:
         with suppress(*_DBUS_ERRORS):
-            if not _sessions_for(profile):
+            if not _sessions_to_close(profile, path):
                 return True
         if time.monotonic() >= deadline:
             return False
@@ -788,6 +798,10 @@ def vpn_disconnect(
     Closes the tunnel whoever opened it: for a BYO profile, call it only if one of your own connects returned `connected`, or the user asks."""
     if not profile_name:
         return VpnError(message="profile_name is required")
+    return _disconnect(profile_name)
+
+
+def _disconnect(profile_name: str, path: str | None = None) -> VpnDisconnectedOk | VpnNotConnected | VpnError:
     try:
         backend = _backend()
     except NoBackend as exc:
@@ -795,7 +809,7 @@ def vpn_disconnect(
     if backend == "openvpn2":
         return _ovpn2_disconnect(profile_name)
     try:
-        matches = _sessions_for(profile_name)
+        matches = _sessions_to_close(profile_name, path)
     except _DBUS_ERRORS as exc:
         return _dbus_failure(profile_name, exc)
     if not matches:
@@ -808,7 +822,7 @@ def vpn_disconnect(
             failures.append(_dbus_error_msg(exc))
     if failures:
         return VpnError(profile_name=profile_name, message="; ".join(failures))
-    cleared = _wait_session_cleared(profile_name)
+    cleared = _wait_session_cleared(profile_name, path=path)
     return VpnDisconnectedOk(profile_name=profile_name, session_cleared=cleared)
 
 
