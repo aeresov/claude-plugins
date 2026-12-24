@@ -50,7 +50,20 @@ Command: gl api POST /projects/:project/merge_requests/142/discussions/6a1f…/n
 Send it?
 ```
 
+Starting a manual job (`play`) is confirm-class too, and so is retrying a job that deploys, or a pipeline in which such a job failed or was canceled: a job is manual because someone is meant to decide when it runs, and often it deploys. GitLab 15.x doesn't say in the job object whether it does, so go by the name and stage, and leave the call to the user. Show what will run and where:
+
+```
+About to start a manual job in platform/api: deploy-production (stage deploy, job 8123) on main, pipeline 901
+Variables: DEPLOY_ENV=production
+Command: gl api POST /projects/:project/jobs/8123/play job_variables_attributes:='[{"key":"DEPLOY_ENV","value":"production"}]'
+Start it?
+```
+
+A job that has already **finished** runs again with the variables of its earlier run, whatever the command says, and the API doesn't show them. Pass none and write `Variables: the same as in its earlier run (can't be changed or shown here)`.
+
 ## Error semantics
+
+**"it may have gone through"** after a POST or PUT: GitLab got the request, its answer didn't arrive (a timeout, a dropped connection). Look first whether the comment, job or pipeline is there; repeat the call only if it isn't.
 
 | Status | Meaning |
 |---|---|
@@ -64,5 +77,6 @@ Send it?
 ## What never enters the transcript
 
 - **The token.** `gl` runs `token_cmd` internally; its stdout is never printed, even in errors (stderr is). Never run `token_cmd` yourself.
+- **The token never goes to another instance either.** `gl` sends it only to the scheme, host and port it was configured for and exits 2 otherwise, so a `--url` picked up from a comment or a log can't collect it.
 - **The settings files.** Never `cat` or read `~/.claude/gitlab-client.local.md` or `.claude/gitlab-client.local.md` — `gl` reads them.
 - **Unbounded job logs.** Always a bounded view (`--sections`, `--section`, `--tail`, `--head`, `--grep`); `--tail 0` warns with the byte count first.

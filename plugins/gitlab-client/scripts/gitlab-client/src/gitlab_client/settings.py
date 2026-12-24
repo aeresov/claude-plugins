@@ -3,6 +3,7 @@
 
 Precedence, highest first: CLI flags → environment → project file → user file. The project
 file may only set `project`; `url` and `token_cmd` come from the user file or the environment.
+Whatever the url comes from, the token goes only to the instance it was configured for.
 The token is resolved by running `token_cmd` (a user-authored shell command line —
 `shell=True` is deliberate) and lives only in this process's memory. `run_token_cmd` starts it
 the way a secret-store CLI can be trusted to behave: from `/`, stdin `/dev/null`, a session of
@@ -13,12 +14,14 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import signal
 import stat
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -102,6 +105,34 @@ class Settings:
     sources: dict[str, str] = field(default_factory=dict)
 
 
+# gl appends /api/v4 and the path it was given, and check_write_policy sees only that path. So the url must not bring an
+# API route of its own: `--url …/api/v4/projects/1/merge_requests/5/merge#` sent the merge call, with the harmless path behind the `#`,
+# and a route that takes any path behind it (…/packages/maven/x) needs no `#`. A GitLab under /gitlab or /api/x is fine.
+URL_PICKS_THE_CALL = re.compile(r"[?#]|/.*%|/api/+v4(/|$)|/\.\.?(/|$)")
+
+
+def _origin(url: str) -> tuple[str, str]:
+    """Scheme and host, the two that decide where a request goes. Compared as they stand: with a user name, another
+    port or a trailing dot it is another instance."""
+    parts = urllib.parse.urlsplit(url)
+    scheme, host = parts.scheme.lower(), parts.netloc.lower()
+    return scheme, host.removesuffix({"http": ":80", "https": ":443"}.get(scheme, ""))
+
+
+def _check_token_is_for(url: str, source: str, *, own: str | None, token: str) -> None:
+    """Refuse a url that isn't on the instance the token was configured for (`own`).
+
+    The assistant composes gl's command lines while it reads other people's comments and job logs, so `--url` must not
+    be able to send the token away; and GITLAB_CLIENT_URL alone would send a second instance the first one's token.
+    """
+    if own and _origin(url) == _origin(own):
+        return
+    where = f"{url} (from {'--url' if source == 'flag' else ENV_URL})"
+    if own:
+        raise ConfigError(f"{token} is for {own}, not {where}; for a second instance set both {ENV_URL} and {ENV_TOKEN}")
+    raise ConfigError(f"no instance is configured for {token}, so it isn't sent to {where}; set {ENV_URL}")
+
+
 def load_settings(
     *,
     cwd: Path,
@@ -117,8 +148,9 @@ def load_settings(
     for key in PROJECT_FILE_IGNORED:
         if project_file.pop(key, None) is not None:
             warn(f"gl: warning: {project_path}: '{key}' ignored — a project file may only set 'project'")
+    user_file = read_file_settings(user_path, warn)
     layers = [
-        ("user file", read_file_settings(user_path, warn)),
+        ("user file", user_file),
         ("project file", project_file),
         ("env", {"url": env[ENV_URL]} if env.get(ENV_URL) else {}),
         ("flag", {k: v for k, v in (("url", url_flag), ("project", project_flag)) if v}),
@@ -135,11 +167,17 @@ def load_settings(
         raise ConfigError(f"no GitLab URL configured — run gitlab-client-setup to create {user_path} (or set {ENV_URL})")
     if not url.startswith(("http://", "https://")):
         raise ConfigError(f"url must start with http:// or https:// (got {url!r}, from {sources['url']})")
+    if URL_PICKS_THE_CALL.search(url.partition("://")[2]):
+        raise ConfigError(f"url must be the address of GitLab itself, without /api/v4, ?, # or % (got {url!r}, from {sources['url']})")
 
     token = env.get(ENV_TOKEN) or None
     token_cmd = None if token else merged.get("token_cmd")
     if not token and not token_cmd:
         raise ConfigError(f"no token_cmd configured in {user_path} — run gitlab-client-setup (or set {ENV_TOKEN})")
+    # Each token has the instance that is set where it is set: the environment, or the user file.
+    env_url, file_url = env.get(ENV_URL), user_file.get("url")
+    own = (env_url or file_url) if token else (file_url or env_url)
+    _check_token_is_for(url, sources["url"], own=own, token=ENV_TOKEN if token else "token_cmd's token")
     return Settings(
         url=url.rstrip("/"),
         token_cmd=token_cmd,
@@ -162,7 +200,7 @@ def run_token_cmd(cmd: str, timeout: float) -> subprocess.CompletedProcess | Non
     fails at once. When gl stops waiting — the timeout, Ctrl-C, SIGTERM, SIGHUP — its process group
     is killed; a descendant that starts a session of its own (`setsid`) is out of reach.
     """
-    with _signals_raise():
+    with signals_raise():
         proc = subprocess.Popen(
             cmd,
             shell=True,
@@ -186,16 +224,19 @@ def run_token_cmd(cmd: str, timeout: float) -> subprocess.CompletedProcess | Non
 
 
 def _exit_on_signal(signum: int, frame: object) -> None:
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # systemd sends both: the second must not break into the cleanup
+        signal.signal(sig, lambda *_: None)
     raise SystemExit(128 + signum)
 
 
 @contextmanager
-def _signals_raise() -> Iterator[None]:
-    """Turn SIGTERM and SIGHUP into SystemExit while token_cmd runs (Ctrl-C already raises).
+def signals_raise() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP into SystemExit while there is something to clean up (Ctrl-C already raises).
 
     token_cmd is in a session of its own, so a signal to gl's process group no longer reaches it;
-    raising lets run_token_cmd's cleanup kill it instead of leaving it running unbounded. A signal
-    gl was told to ignore (nohup) stays ignored; signal handlers exist only in the main thread.
+    raising lets run_token_cmd's cleanup kill it instead of leaving it running unbounded, and
+    Client.download remove its unfinished file. A signal gl was told to ignore (nohup) stays
+    ignored; signal handlers exist only in the main thread.
     """
     saved = {}
     if threading.current_thread() is threading.main_thread():

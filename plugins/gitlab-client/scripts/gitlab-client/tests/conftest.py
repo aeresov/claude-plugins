@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Shared fixtures: a stub urllib opener, a Client wired to it, and a `run_gl` CLI runner."""
 
+import http.client
 import io
 import json
+import socket
+import threading
 import urllib.error
 from email.message import Message
 
@@ -70,6 +73,35 @@ def opener():
     o = StubOpener()
     yield o
     assert not o.queue, f"unconsumed canned responses: {o.queue}"
+
+
+@pytest.fixture
+def raw_server():
+    """serve(bytes, …) → base URL of a server that answers each connection with the next of them, as is, and hangs up."""
+    listeners = []
+
+    def serve(*answers):
+        listener = socket.create_server(("127.0.0.1", 0))
+        listeners.append(listener)
+
+        def run():
+            for answer in answers:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn, conn.makefile("rb") as request:
+                    request.readline()
+                    length = http.client.parse_headers(request).get("Content-Length", "0")
+                    request.read(int(length))  # hanging up on a body nobody read would be a reset
+                    conn.sendall(answer)
+
+        threading.Thread(target=run, daemon=True).start()
+        return f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+    yield serve
+    for listener in listeners:
+        listener.close()
 
 
 @pytest.fixture

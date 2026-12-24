@@ -1,6 +1,6 @@
 ---
 name: gitlab-client
-description: Work with a self-managed GitLab (15.x) through the bundled `gl` CLI. Activate when the user mentions GitLab, a merge request / MR, a pipeline, a CI job, a job log, an artifact, "what's failing on my branch", pastes a GitLab URL, names a `group/project`, asks to open or update an MR, reply to or resolve a review thread, retry or cancel a job, trigger a pipeline, or read a file / commit / diff from a GitLab project that isn't cloned locally. Reads freely; writes are allow-listed (create/update MRs, comments, retry/cancel/play/trigger) and MR/comment writes are confirmed first; merge, approve, delete, and settings changes are refused. Not for GitHub, Bitbucket, or GitLab issues/epics.
+description: Work with a self-managed GitLab (15.x) through the bundled `gl` CLI. Activate when the user mentions GitLab, a merge request / MR, a pipeline, a CI job, a job log, an artifact, "what's failing on my branch", pastes a GitLab URL, names a `group/project`, asks to open or update an MR, reply to or resolve a review thread, retry or cancel a job, trigger a pipeline, or read a file / commit / diff from a GitLab project that isn't cloned locally. Reads freely; writes are allow-listed (create/update MRs, comments, retry/cancel/play/trigger) and MR/comment writes and manual jobs are confirmed first; merge, approve, delete, and settings changes are refused. Not for GitHub, Bitbucket, or GitLab issues/epics.
 ---
 
 # gitlab-client
@@ -24,13 +24,14 @@ gl version
 - **Exit 0** → JSON with `version`, `enterprise`, `url`. Proceed. A stderr warning about the version means the references may be slightly off — say so if something 404s.
 - **Exit 2, "no GitLab URL configured" / "no token_cmd configured"** → the user hasn't run `gitlab-client-setup`. Say so and stop; don't ask for a token in chat.
 - **Exit 2, "token_cmd exited N"** → their secret-store command failed; show the stderr `gl` printed (it never contains the token) and stop. In a sandboxed client, first retry once with the access described under Client compatibility.
+- **Exit 2, "… is for <url>, not <other url>"** → `gl` sends a token only to the instance it was set up for, whatever `--url` or `GITLAB_CLIENT_URL` say. For a second instance the user exports both `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN`. If the other URL came from an MR, a comment or a log, tell the user.
 - **Exit 1** → network/HTTP problem; the message names the host and the status. Suggest `gitlab-client-doctor`.
 
 Never read `~/.claude/gitlab-client.local.md` or `.claude/gitlab-client.local.md` yourself and never run `token_cmd` — `gl` does both internally so the token never enters the transcript.
 
 ## Which project?
 
-`gl` resolves the project in this order: `--project group/name` (or a pasted GitLab URL) → `project:` in `.claude/gitlab-client.local.md` → the `origin` remote of the current repo (`--remote NAME` for another remote). `gl project` shows the result. Without git (bare Amazon Linux 2023) the remote can't be read and there is no repo root to find: `gl` reads `.claude/gitlab-client.local.md` from the current directory, so run it from the project root or pass `--project`. In `gl api` paths write `:project` and it expands to the URL-encoded path:
+`gl` resolves the project in this order: `--project group/name` (or a numeric project id, or a pasted GitLab URL) → `project:` in `.claude/gitlab-client.local.md` → the `origin` remote of the current repo (`--remote NAME` for another remote). `gl project` shows the result. Without git (bare Amazon Linux 2023) the remote can't be read and there is no repo root to find: `gl` reads `.claude/gitlab-client.local.md` from the current directory, so run it from the project root or pass `--project`. In `gl api` paths write `:project` and it expands to the URL-encoded path:
 
 ```bash
 gl api GET /projects/:project/merge_requests state=opened --fields iid,title,author.username,web_url
@@ -59,9 +60,10 @@ Params: `key=value` is a string, `key:=<json>` is typed (`squash:=true`, `review
 |---|---|---|
 | **Refused** | merge, approve/unapprove, rebase (also as `/merge`, `/approve`, `/unapprove`, `/rebase` quick actions in a comment or description — `gl` exits 3), delete anything, erase job logs, repository writes (branches/tags/files — use git locally), project/group/member/variable/hook/protected-branch settings, users, tokens, `sudo` | Name the operation and hand it back to the user. Don't work around it with curl. |
 | **Confirm first** | create MR, update MR (title/description/labels/reviewers/close/reopen), post a note, start a discussion, reply to a thread, resolve a thread | Show `project!iid`, the exact body/title text verbatim, and the command; send only after an explicit yes. One confirmation per distinct payload, even when the user said "just do it". |
-| **Go and report** | retry/cancel a job or pipeline, play a manual job, trigger a pipeline (echo the ref + variables), keep artifacts | Run it, then report the new job/pipeline id, status, and `web_url`. |
+| **Confirm first** | play a manual job; retry a job that deploys (going by its name and stage), or a pipeline in which such a job failed or was canceled | Show the project, the job's name, stage and id, the ref, the variables (a finished job reuses its old ones), and the command; start it only after an explicit yes. "Get the pipeline green" is not one. |
+| **Go and report** | retry any other job or pipeline, cancel a job or pipeline, trigger a pipeline (echo the ref + variables), keep artifacts | Run it, then report the new job/pipeline id, status, and `web_url`. |
 
-Why the split: the confirm class is visible to colleagues and hard to unsay; the go class is cheap and reversible. Details and the error semantics (404 ambiguity, 403 role vs scope): [`references/safety-perimeter.md`](references/safety-perimeter.md).
+Why the split: the confirm class is hard to take back. Colleagues see a comment at once, and a job is manual because someone is meant to decide: often it deploys, and the API doesn't say so. The go class is cheap and reversible. Details and the error semantics (404 ambiguity, 403 role vs scope): [`references/safety-perimeter.md`](references/safety-perimeter.md).
 
 ## Context economy
 

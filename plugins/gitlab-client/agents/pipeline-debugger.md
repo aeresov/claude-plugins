@@ -1,6 +1,6 @@
 ---
 name: pipeline-debugger
-description: Read-only GitLab CI triage driven by the bundled `gl` CLI. Use when a pipeline or job has failed and the question is "why" — it walks the pipeline (including child pipelines), reads the failing jobs' logs section by section, correlates with the MR diff when there is one, and returns a compact report with the decisive log excerpt, the probable cause, and a suggested next step. Do NOT use for a single job log you already know the id of (run `gl log` inline), for anything that needs a write (it refuses — retry/cancel/play are recommendations only), or for non-GitLab CI.
+description: Read-only GitLab CI triage driven by the bundled `gl` CLI. Use when a pipeline or job has failed and the question is "why" — it walks the pipeline (including child and multi-project pipelines), reads the failing jobs' logs section by section, correlates with the MR diff when there is one, and returns a compact report with the decisive log excerpt, the probable cause, and a suggested next step. Do NOT use for a single job log you already know the id of (run `gl log` inline), for anything that needs a write (it refuses — retry/cancel/play are recommendations only), or for non-GitLab CI.
 tools: Bash, Read, Grep, Glob
 model: sonnet
 ---

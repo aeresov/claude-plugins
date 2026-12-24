@@ -293,7 +293,7 @@ COMMANDS: dict[str, Command] = {
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--url", help="GitLab base URL (overrides settings)")
+    common.add_argument("--url", help="GitLab base URL (overrides settings; must be on the instance the token is for)")
     common.add_argument("--project", help="group/name or a GitLab URL (overrides settings and the git remote)")
     common.add_argument("--remote", default="origin", help="git remote to derive the project from (default: origin)")
     common.add_argument("-q", "--quiet", action="store_true", help="suppress warnings on stderr (errors still print)")

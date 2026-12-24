@@ -34,7 +34,8 @@ Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run
 - Run: `"<plugin-root>/scripts/gl" version; echo "exit=$?"`
 - PASS if the exit code is **not 2** (an exit of 0 or 1 means the token was obtained — 1 is a network/HTTP problem for check 5). Keep the stdout/stderr for check 5.
 - **Never print the token.** `gl` never prints it either; its error text shows only `token_cmd`'s stderr and exit code.
-- FAIL (exit 2) → show `gl`'s stderr line, then: "`token_cmd` did not produce a token. Common causes: the secret-store CLI isn't logged in, the secret path is wrong, the command prints more than one line, or (in a sandboxed client) the sandbox blocks the keychain or home directory it needs — rerun the check with that access allowed. Fix `token_cmd` in `~/.claude/gitlab-client.local.md` or re-run `gitlab-client-setup`."
+- FAIL (exit 2) and the line says a token `is for <url>, not <other url>` → show it, then: "`GITLAB_CLIENT_URL` names another instance than the one the token is for, and `gl` doesn't send a token elsewhere. Unset it, or export `GITLAB_CLIENT_TOKEN` for that instance as well."
+- FAIL (exit 2) otherwise → show `gl`'s stderr line, then: "`token_cmd` did not produce a token. Common causes: the secret-store CLI isn't logged in, the secret path is wrong, the command prints more than one line, or (in a sandboxed client) the sandbox blocks the keychain or home directory it needs — rerun the check with that access allowed. Fix `token_cmd` in `~/.claude/gitlab-client.local.md` or re-run `gitlab-client-setup`."
 
 ### 5. Instance reachable, version (live; only if 4 passed)
 
