@@ -333,9 +333,16 @@ def path_query(path: str) -> dict[str, list[str]]:
 
 # GitLab runs quick actions in MR descriptions, notes and discussions — all allow-listed — so a
 # `/merge` or `/approve` line in a body would do what WRITE_ALLOW refuses by path. A command only
-# counts when it opens a line and is followed by a space or the line end, as GitLab parses it.
-_QUICK_ACTION = re.compile(r"^[ \t]*/(merge|approve|unapprove|rebase)(?=[ \t]|$)", re.I | re.M)
+# counts when it opens a line and is followed by whitespace or the text's end, as GitLab parses it.
+# GitLab deletes every \r first (lib/gitlab/quick_actions/extractor.rb), so match without them too.
+# `/shrug X` and `/tableflip X` are stored as `X` plus a smiley, which the next update of the MR parses again.
+_QUICK_ACTION = re.compile(r"^[^\S\n]*(?:/(?:shrug|tableflip)[^\S\n]+)*/(merge|approve|unapprove|rebase)(?=\s|$)", re.I | re.M)
 MERGE_SHA_PARAM = "merge_request_diff_head_sha"  # the Notes API's companion to /merge
+
+
+def param_name(key: str) -> str:
+    """The top-level parameter Rack stores KEY under: `[sudo]`, `sudo[]` and `sudo[x]` are all `sudo`."""
+    return key.lstrip("[]").split("[", 1)[0].split("]", 1)[0]
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -355,10 +362,10 @@ def check_body_policy(keys: Iterable[str], values: Any) -> None:
     `keys` are the parameter names (body and PATH query); `values` is everything that will be sent,
     walked recursively for quick-action lines.
     """
-    if MERGE_SHA_PARAM in (k.rstrip("[]") for k in keys):
+    if MERGE_SHA_PARAM in map(param_name, keys):
         raise PolicyError(f"refused by gitlab-client write policy: {MERGE_SHA_PARAM} (merging) is not allowed")
     for text in _strings(values):
-        if m := _QUICK_ACTION.search(text):
+        if m := _QUICK_ACTION.search(text.replace("\r", "")):
             raise PolicyError(f"refused by gitlab-client write policy: quick action /{m.group(1).lower()} in the request (merge/approve/unapprove/rebase are refused)")
 
 

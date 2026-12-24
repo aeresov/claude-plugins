@@ -47,7 +47,7 @@ gl log <job_id> --section step_script --tail 80                   # the part tha
 gl log <job_id> --grep 'error|failed|exception|traceback' -C 3    # targeted search with context
 ```
 
-`gl` caches the trace; add `--refresh` while the job is still running. Size caps: the runner truncates at 4 MB by default, the instance at 100 MB — a silent cut-off mid-log is usually the runner cap.
+`gl` downloads the trace on every call until the job has ended, then caches it, so no `--refresh` is needed while a job runs. After an erase, `--refresh` fetches it again. Size caps: the runner truncates at 4 MB by default, the instance at 100 MB — a silent cut-off mid-log is usually the runner cap.
 
 ## Retry / cancel / play (go and report)
 

@@ -8,8 +8,8 @@ Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run
 
 ### 1. `python3` ≥ 3.9 on PATH
 
-- Run: `python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'`
-- PASS if exit 0.
+- Run: `python3 --version`
+- PASS if it prints 3.9 or newer.
 - FAIL → "gitlab-client needs `python3` 3.9 or newer on PATH (it runs the bundled client with the system interpreter — no venv). Amazon Linux 2023 / Fedora / RHEL: `sudo dnf install python3`; Debian/Ubuntu: `sudo apt install python3`; macOS: `brew install python`."
 
 ### 2. User settings file present
@@ -21,10 +21,10 @@ Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run
 
 ### 3. Settings valid (only if 2 passed; `n/a` when env-only)
 
-- **Never read or `cat` the settings files** — a hand-written `token_cmd` may contain the token itself, and whatever you read lands in the transcript. Use silent greps over the **frontmatter only** (`gl` ignores the Markdown body, so free-form notes there must not fail the check). For each file that exists (`~/.claude/gitlab-client.local.md`, then `.claude/gitlab-client.local.md`):
-  - `sed -n '2,/^---$/p' FILE | grep -qE '^url: *["'"'"']?https?://'` → url present
-  - `sed -n '2,/^---$/p' FILE | grep -qE '^token_cmd: *[^ ]'` → token_cmd present
-  - `sed -n '2,/^---$/p' FILE | grep -oE '^[A-Za-z_]+:' | sort -u` → the key names in use (prints only names, never values)
+- **Never read or `cat` the settings files** — a hand-written `token_cmd` may contain the token itself, and whatever you read lands in the transcript. For each file that exists (`~/.claude/gitlab-client.local.md`, then `.claude/gitlab-client.local.md`), run this one line, which prints key names and never a value:
+  - `grep -noE '^(---[[:space:]]*$|url: *["'"'"']?https?://|[A-Za-z_]+:)' FILE; grep -nE '^token_cmd:[[:space:]]*$' FILE`
+  - Only the keys between the `---` on line 1 and the next `---` count: `gl` ignores the Markdown body, so free-form notes there must not fail the check. Without `---` on line 1, `gl` reads nothing from the file: every key is missing.
+  - `url:` followed by `http://` or `https://` → url present. `token_cmd:` listed once → token_cmd present; listed a second time, as the last line, → it is empty. (`gl` reads the values itself, with its own parser.)
 - PASS if `url` and `token_cmd` are each present in the **user** file (a project file's copies don't count — `gl` ignores them) and every key name is one of `url:`, `token_cmd:`, `project:`.
 - WARN if the project file sets `url:` or `token_cmd:` → "`.claude/gitlab-client.local.md` sets `<key>`, which `gl` ignores in a project file: only `project:` is read there, so a checkout can't redirect your token or run its own command. Remove it. For a repo on a second instance, export `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN` instead."
 - FAIL → "`~/.claude/gitlab-client.local.md` needs `url: https://…` and `token_cmd: <command printing the token>` in its frontmatter. Re-run `gitlab-client-setup`, or see `skills/gitlab-client/references/local-settings.md`." (For an unknown key: "unknown key `<k>` in a gitlab-client settings file — only `url`, `token_cmd`, `project` are read.")
