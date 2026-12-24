@@ -8,6 +8,8 @@ import os
 import shutil
 import stat
 import subprocess
+import sysconfig
+from importlib.metadata import distributions
 from pathlib import Path
 
 import pytest
@@ -96,14 +98,14 @@ def project(request, tmp_path) -> Project:
 
 
 def test_first_launch_builds_the_venv_for_this_host_then_syncs_and_runs(project):
-    assert project.launch("--flag") == [project.venv_call, "sync --quiet", "run --quiet openvpn-mcp --flag"]
+    assert project.launch("--flag") == [project.venv_call, "sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp --flag"]
     assert (project.venv / "pyvenv.cfg").is_file()
 
 
 def test_matching_venv_is_kept(project):
     project.launch()
     (project.venv / "keep-me").write_text("x")
-    assert project.launch() == ["sync --quiet", "run --quiet openvpn-mcp"]
+    assert project.launch() == ["sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp"]
     assert (project.venv / "keep-me").exists()
 
 
@@ -112,7 +114,7 @@ def test_sessions_that_start_together_build_the_venv_once(project):
     # to build over it. Either way a server failed to start, and Claude Code doesn't try it again for 15 minutes.
     calls = project.launch_together(3, STUB_VENV_SECONDS="0.5")
     assert calls.count(project.venv_call) == 1
-    assert calls.count("run --quiet openvpn-mcp") == 3
+    assert calls.count("run --quiet --no-dev openvpn-mcp") == 3
 
 
 def test_a_lock_that_cannot_be_had_does_not_stop_the_server(project):
@@ -120,7 +122,7 @@ def test_a_lock_that_cannot_be_had_does_not_stop_the_server(project):
     stub = project.root / "bin" / "flock"
     stub.write_text("#!/bin/sh\nexit 1\n")
     stub.chmod(0o755)
-    assert project.launch() == [project.venv_call, "sync --quiet", "run --quiet openvpn-mcp"]
+    assert project.launch() == [project.venv_call, "sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp"]
 
 
 def test_a_running_server_does_not_hold_up_the_next_start(project):
@@ -159,7 +161,7 @@ def test_system_venv_of_an_unreleased_python_build_is_kept(tmp_path):
     assert project.launch()[0] == project.venv_call
     assert "version_info = 3.12.0\n" in (project.venv / "pyvenv.cfg").read_text()
     (project.venv / "keep-me").write_text("x")
-    assert project.launch() == ["sync --quiet", "run --quiet openvpn-mcp"]
+    assert project.launch() == ["sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp"]
     assert (project.venv / "keep-me").exists()
 
 
@@ -167,7 +169,7 @@ def test_system_venv_that_records_no_version_is_left_to_uv(tmp_path):
     project = Project(tmp_path, "3.12.3")
     project.venv.mkdir()
     (project.venv / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = true\n")
-    assert project.launch() == ["sync --quiet", "run --quiet openvpn-mcp"]
+    assert project.launch() == ["sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp"]
 
 
 @pytest.mark.parametrize("recorded", ["3.12", "3.12.16"])
@@ -175,7 +177,7 @@ def test_managed_venv_on_the_pinned_version_is_kept_in_either_spelling(tmp_path,
     project = Project(tmp_path, "3.9.25")
     project.venv.mkdir()
     (project.venv / "pyvenv.cfg").write_text(MANAGED_CFG.replace("version_info = 3.12", f"version_info = {recorded}"))
-    assert project.launch() == ["sync --quiet", "run --quiet openvpn-mcp"]
+    assert project.launch() == ["sync --quiet --no-dev", "run --quiet --no-dev openvpn-mcp"]
 
 
 @pytest.mark.parametrize("recorded", ["3.15.2", "3.1", "3.120"])
@@ -184,6 +186,13 @@ def test_managed_venv_on_another_python_version_is_replaced(tmp_path, recorded):
     project.venv.mkdir()
     (project.venv / "pyvenv.cfg").write_text(MANAGED_CFG.replace("version_info = 3.12", f"version_info = {recorded}"))  # e.g. what a bare `uv sync` built
     assert project.launch()[0] == "venv --python 3.12 --quiet"
+
+
+def test_the_venv_leaves_the_system_its_own_cryptography():
+    # Packages in the venv hide the system's. openvpn3 imports the distribution's pyOpenSSL, which works only with the
+    # `cryptography` (and `cffi`) the distribution built it for. These tests run in a venv installed from uv.lock.
+    installed = {dist.name.lower() for dist in distributions(path=[sysconfig.get_path("purelib"), sysconfig.get_path("platlib")])}
+    assert "mcp" in installed and not installed & {"cryptography", "cffi", "pyopenssl", "dbus-python", "six"}
 
 
 def test_the_default_system_interpreter_is_usr_bin_python3():

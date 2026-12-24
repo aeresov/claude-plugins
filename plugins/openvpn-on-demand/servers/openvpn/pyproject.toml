@@ -1,6 +1,6 @@
 [project]
 name = "openvpn-mcp"
-version = "0.15.1"
+version = "0.15.2"
 description = "MCP server that brings a VPN tunnel up and down: openvpn3-linux over D-Bus via the openvpn3 Python module, or the distribution's OpenVPN 2.6 where openvpn3 is not packaged. Ships as part of the openvpn-on-demand Claude Code and Codex plugin."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,11 @@ dev = [
 
 [project.scripts]
 openvpn-mcp = "openvpn_mcp:main"
+
+[tool.uv]
+# `pyjwt[crypto]`, which mcp asks for, pulls it in; this server never loads it. In the venv it would hide the system's, and
+# the system's pyOpenSSL, which openvpn3 imports, works only with that one. The marker is never true: not installed.
+override-dependencies = ["cryptography; sys_platform == 'never'"]
 
 [build-system]
 requires = ["uv_build>=0.11.7,<0.12"]
@@ -52,6 +57,15 @@ known-first-party = ["openvpn_mcp", "_fakes"]
 [tool.ty.environment]
 python-version = "3.10"
 root = ["./src", "./tests"]
+
+[tool.ty.analysis]
+replace-imports-with-any = ["dbus", "openvpn3"]  # system packages: the same answer whether they are installed or not
+
+# IPv4 and IPv6 networks compared in one loop; they never meet at run time. Settled here and not in the file: any change
+# to it makes users with a root-owned copy reinstall that copy. Fix it there with the next change that is worth that.
+[[tool.ty.overrides]]
+include = ["src/openvpn_mcp/ovpn2_helper.py"]
+rules = { invalid-argument-type = "ignore" }
 
 [tool.ty.src]
 include = ["src", "tests"]

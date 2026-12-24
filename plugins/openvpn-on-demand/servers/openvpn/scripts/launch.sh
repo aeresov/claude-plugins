@@ -51,7 +51,8 @@ if ! venv_fits; then
   rm -rf .venv
   make_venv
 fi
-uv sync --quiet
+# --no-dev, here and below: the development tools are most of the download, and the client waits 30 seconds for the server.
+uv sync --quiet --no-dev
 
 exec 9<&- # the server lives as long as its session
-exec uv run --quiet openvpn-mcp "$@"
+exec uv run --quiet --no-dev openvpn-mcp "$@"

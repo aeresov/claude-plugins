@@ -52,6 +52,14 @@ class Host:
             self._monkeypatch.setitem(sys.modules, name, module)
         return sessions
 
+    def install_openvpn3_that_fails_to_load(self, folder: Path) -> None:
+        """The openvpn3 CLI and python3-dbus are there; `import openvpn3` ends in something other than an ImportError."""
+        (folder / "openvpn3.py").write_text("raise AttributeError(\"module 'lib' has no attribute 'GEN_EMAIL'\")\n")
+        self._monkeypatch.syspath_prepend(folder)
+        self._monkeypatch.delitem(sys.modules, "openvpn3")
+        self._monkeypatch.setitem(sys.modules, "dbus", self._modules["dbus"])
+        self._monkeypatch.setattr(ovpn2.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("systemctl", "openvpn3") else None)
+
 
 @pytest.fixture
 def host(monkeypatch, server, tmp_path) -> Host:
@@ -89,6 +97,18 @@ def test_openvpn3_installed_while_the_server_runs_is_used_by_the_next_call(serve
     # The modules' own exception is part of the failure surface again: a D-Bus error is an answer, not a crash.
     sessions.raise_on_fetch = True
     assert server.vpn_status().message == "D-Bus error: fetch failed"
+
+
+def test_an_openvpn3_module_that_fails_to_load_is_an_answer_with_the_reason(server, host, tmp_path, monkeypatch):
+    # Seen with Ubuntu's pyOpenSSL, which openvpn3 imports, on a `cryptography` it was not made for. Up to 0.15.1 that
+    # ended the server at start, and the session had no tool to say why.
+    host.install_openvpn3_that_fails_to_load(tmp_path)
+    host.install_openvpn2()  # not taken instead: openvpn3 is what this host uses
+    result = server.vpn_status()
+    assert result.status == "error" and "openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported" in result.message
+    assert "AttributeError: module 'lib' has no attribute 'GEN_EMAIL'" in result.message
+    monkeypatch.setenv(server.BACKEND_ENV, "openvpn3")
+    assert "AttributeError: module 'lib' has no attribute 'GEN_EMAIL'" in server.vpn_status().message
 
 
 def test_a_backend_once_found_is_kept(server, host):
