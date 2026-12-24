@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 authors = [{ name = "aeresov" }]
 keywords = ["mcp", "openvpn", "openvpn3", "vpn"]
 dependencies = [
-    "anyio>=4.5",
+    "anyio>=4.14.2", # before that, a waiting call cancelled at the wrong moment could keep the turn for good
     "mcp>=1.2.0,<2",
     "pydantic>=2.0",
 ]

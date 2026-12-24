@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+import anyio.from_thread
 import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.shared.message import SessionMessage
@@ -107,6 +108,27 @@ def test_a_connect_cancelled_while_it_waits_is_never_started(connect, talk):
 
     talk(conversation)
     assert connect.started == ["first"]
+
+
+def test_a_call_cancelled_as_its_turn_comes_is_not_started(server, connect, talk, monkeypatch):
+    # A busy machine can take milliseconds to get the worker thread going; here it takes until the cancellation is answered.
+    cancelled = threading.Event()
+    check = anyio.from_thread.check_cancelled
+    monkeypatch.setattr(anyio.from_thread, "check_cancelled", lambda: (cancelled.wait(3), check()))
+    connect.release.set()
+
+    async def conversation(client: Client) -> None:
+        await client.call(1, "vpn_connect", profile_name="first")
+        await client.send("ping", 2)
+        assert await client.answer() == (2, "result")
+        await client.cancel(1)
+        assert await client.answer() == (1, "Request cancelled")
+        cancelled.set()
+        await client.call(3, "vpn_status")
+        assert await client.answer() == (3, "result")
+
+    talk(conversation)
+    assert connect.started == []
 
 
 @pytest.mark.parametrize("ends_in", ["an answer", "an exception"])

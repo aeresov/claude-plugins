@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import anyio
+import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
@@ -141,8 +142,12 @@ def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def register(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         async def call(*args: Any, **kwargs: Any) -> Any:
+            def turn() -> Any:
+                anyio.from_thread.check_cancelled()  # cancelled between getting the turn and this thread's start
+                return fn(*args, **kwargs)
+
             try:
-                return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs), limiter=_TURNS)
+                return await anyio.to_thread.run_sync(turn, limiter=_TURNS)
             finally:
                 # The thread runs to its end even if the call was cancelled meanwhile. Stop here then: mcp has already
                 # answered a cancelled call, and answering it again would end the server.
