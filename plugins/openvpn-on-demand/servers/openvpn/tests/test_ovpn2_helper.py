@@ -9,7 +9,6 @@ import io
 import ipaddress
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +19,13 @@ import pytest
 
 from openvpn_mcp import ovpn2_helper as helper
 from openvpn_mcp.ovpn2_helper import Refused, sanitize_profile
+
+
+@pytest.fixture(autouse=True)
+def _the_path_is_put_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """helper.main() sets the PATH of the whole process, and later tests look for programs on the real one."""
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+
 
 PEM = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUexample\n-----END CERTIFICATE-----"
 
@@ -2038,22 +2044,10 @@ def test_standard_library_only():
     assert imported - {"__future__"} <= set(sys.stdlib_module_names)
 
 
-def python_3_9() -> str | None:
-    for candidate in ("/usr/bin/python3", shutil.which("python3.9") or ""):
-        if candidate and Path(candidate).exists():
-            probe = subprocess.run([candidate, "-c", "import sys; print(sys.version_info[:2] == (3, 9))"], capture_output=True, text=True, check=False)
-            if probe.stdout.strip() == "True":
-                return candidate
-    return None
-
-
-def test_runs_under_a_real_python_3_9():
+def test_runs_under_a_real_python_3_9(python_3_9):
     # The helper runs as root under the system python3, 3.9 on Amazon Linux 2023. Every other test imports it through
     # the package on Python >= 3.10, and a syntax check does not notice a 3.10-only call or a type union built at
     # runtime; this runs the real thing where a 3.9 interpreter exists (it does on the host this backend was built for).
-    python = python_3_9()
-    if python is None:
-        pytest.skip("no Python 3.9 on this machine")
     script = (
         "import importlib.util, json, sys\n"
         "from pathlib import Path\n"
@@ -2065,13 +2059,13 @@ def test_runs_under_a_real_python_3_9():
         "print(json.dumps({'lines': len(text.splitlines()), 'dropped': dropped, 'routes': routes, 'argv': len(argv), 'state': state['state'],"
         " 'unit': h.unit_name('demo'), 'rollback': h.rollback_unit('demo', 'timer'), 'how': h._how(('local', '', 'lo')), 'diag': h.diagnose(['Server poll timeout'])}))\n"
     )
-    proc = subprocess.run([python, "-I", "-c", script, helper.__file__, AWS_PUSH], input=AWS_PROFILE, capture_output=True, text=True, check=False)
+    proc = subprocess.run([python_3_9, "-I", "-c", script, helper.__file__, AWS_PUSH], input=AWS_PROFILE, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
     assert out["dropped"] == ["dev", "resolv-retry", "verb", "dhcp-option"] and out["routes"] == [["10.0.0.0/16"], [], True]
     assert out["state"] == "failed" and out["unit"] == "openvpn-on-demand-demo.service" and out["argv"] > 40
     for args in (["--help"], ["status", "bad name"]):
-        proc = subprocess.run([python, "-I", helper.__file__, *args], capture_output=True, text=True, check=False)
+        proc = subprocess.run([python_3_9, "-I", helper.__file__, *args], capture_output=True, text=True, check=False)
         assert proc.returncode in (0, 1) and "Traceback" not in proc.stderr, proc.stderr
 
 

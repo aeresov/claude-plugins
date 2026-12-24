@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the version check compares with main
 
       # The Claude Code CLI needs Node >= 22; on an older Node, npm quietly installs the last
       # release that still supported it, so CI would validate with a stale CLI.
@@ -48,11 +50,36 @@ jobs:
       - name: Check shared Claude and Codex package metadata
         run: ./scripts/check-version-sync.sh
 
-      - name: Test marketplace validation and portable credential recipes
-        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Check that every changed plugin has a new version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=origin/main
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            # main before this push; a force-push can have left that commit out of the clone.
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null && base=$BEFORE || base=HEAD^
+          fi
+          scripts/check-version-bump.py "$base"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
+
+      # Some scripts run under the user's own python3: 3.9 on Amazon Linux 2023. The tests that need a
+      # real one, and those that need the pytest-httpchain package, fail in CI when it is missing.
+      - name: Install Python 3.9 and the documented pytest-httpchain
+        run: |
+          set -euo pipefail
+          uv python install 3.9
+          python3.9 --version
+          version=$(cd scripts/tests && python3 -c 'from test_httpchain_workflow import documented_version; print(*documented_version(), sep=".")')
+          uv venv --python 3.13 "$RUNNER_TEMP/httpchain"
+          uv pip install --python "$RUNNER_TEMP/httpchain/bin/python" "pytest-httpchain==$version.*"
+          echo "HTTPCHAIN_TEST_PYTHON=$RUNNER_TEMP/httpchain/bin/python" >> "$GITHUB_ENV"
+
+      - name: Test the checkers, the portable recipes and the shared scripts
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          HOST_PYTHON=python3.9 python3 -m unittest scripts/tests/test_find_settings.py
 
       # Runs each project's own `make check` — ruff, ruff format --check, ty, pytest — so the
       # local gate and CI are the same command by construction and cannot drift apart.
@@ -81,3 +108,49 @@ jobs:
           if [ "$found" -eq 0 ]; then
             echo "No in-tree Python projects found."
           fi
+
+  # The rest of the openvpn-on-demand suite runs on fakes. This opens real tunnels to a local server.
+  live-tunnel:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [openvpn2, openvpn3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENVPN_OD_LIVE: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Connect with OpenVPN 2
+        if: matrix.backend == 'openvpn2'
+        working-directory: plugins/openvpn-on-demand/servers/openvpn
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends openvpn >/dev/null
+          uv sync --locked --group dev --quiet
+          uv run --frozen pytest -q tests/test_live.py
+
+      # openvpn3 is packaged from Ubuntu 25.10 on, newer than the runner. Its services need a booted
+      # systemd (D-Bus, hostnamed), hence /sbin/init, and /dev/net/tun open to their account, as udev sets it.
+      - name: Connect with OpenVPN 3
+        if: matrix.backend == 'openvpn3'
+        run: |
+          set -euo pipefail
+          docker build --quiet --tag live - <<'EOF'
+          FROM ubuntu:26.04
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+              ca-certificates dbus iproute2 openssl openvpn openvpn3-client python3 python3-dbus systemd-sysv util-linux
+          EOF
+          docker run --detach --name live --privileged --cgroupns private --tmpfs /run --tmpfs /run/lock \
+            --volume "$PWD:/repo:ro" --volume "$(command -v uv):/usr/local/bin/uv:ro" live /sbin/init
+          docker exec live timeout 60 bash -c 'until systemctl is-system-running 2>/dev/null | grep -E "running|degraded"; do sleep 1; done'
+          docker exec --env OPENVPN_OD_LIVE live bash -euc '
+            chmod 666 /dev/net/tun
+            cp -r /repo/plugins/openvpn-on-demand/servers/openvpn /root/server
+            cd /root/server
+            uv sync --locked --group dev --quiet
+            uv run --frozen pytest -q tests/test_live.py'

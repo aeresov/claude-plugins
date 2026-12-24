@@ -7,6 +7,9 @@ modules aren't importable. Tests get a stub surface big enough that
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 import types
 from typing import Any
@@ -54,6 +57,20 @@ def _no_backend_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """A backend forced in the developer's shell must not reach the tests: with OPENVPN_OD_BACKEND=openvpn2 on a host
     that has OpenVPN 2, the tool tests written for the faked openvpn3 backend would run real systemctl and sudo."""
     monkeypatch.delenv(_server.BACKEND_ENV, raising=False)
+
+
+@pytest.fixture
+def python_3_9() -> str:
+    """A real Python 3.9, the system `python3` of Amazon Linux 2023, for the scripts that run under it. A developer's
+    machine may have none; CI installs one, and a skip there would hide that the tests never run."""
+    for candidate in ("/usr/bin/python3", shutil.which("python3.9")):
+        if candidate and os.path.exists(candidate):
+            probe = subprocess.run([candidate, "-c", "import sys; print(sys.version_info[:2] == (3, 9))"], capture_output=True, text=True, check=False)
+            if probe.stdout.strip() == "True":
+                return candidate
+    if os.environ.get("CI"):
+        pytest.fail("no Python 3.9 found, though CI should have installed one")
+    pytest.skip("no Python 3.9 on this machine")
 
 
 @pytest.fixture

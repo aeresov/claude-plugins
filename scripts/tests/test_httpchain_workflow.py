@@ -12,6 +12,8 @@ import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# CI installs the package. There, a missing HTTPCHAIN_TEST_PYTHON is an error, not a reason to skip.
+PACKAGE_TESTS = os.environ.get("HTTPCHAIN_TEST_PYTHON") or os.environ.get("CI")
 PLUGIN = ROOT / "plugins/pytest-httpchain"
 CHECKLIST = PLUGIN / "setup-checklist.md"
 SKILL = PLUGIN / "skills/pytest-httpchain"
@@ -124,7 +126,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
 
-@unittest.skipUnless(os.environ.get("HTTPCHAIN_TEST_PYTHON"), "optional package contract")
+@unittest.skipUnless(PACKAGE_TESTS, "optional package contract")
 class PackageContractTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="httpchain-contract-")
@@ -173,7 +175,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertEqual([entry["code"] for entry in diagnostics], ["HTTPCHAIN039"])
 
 
-@unittest.skipUnless(os.environ.get("HTTPCHAIN_TEST_PYTHON"), "optional package contract")
+@unittest.skipUnless(PACKAGE_TESTS, "optional package contract")
 class DocumentationContractTests(unittest.TestCase):
     """The authoring reference against the package release it documents."""
 

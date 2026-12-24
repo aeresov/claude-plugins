@@ -971,20 +971,8 @@ def test_python_3_9_syntax():
     ast.parse(Path(dnscheck.__file__).read_text(), feature_version=(3, 9))
 
 
-def test_runs_under_a_real_python_3_9():
+def test_runs_under_a_real_python_3_9(python_3_9):
     # A syntax check doesn't notice a 3.10-only call; where a 3.9 interpreter exists, run the file with it.
-    import shutil
-
-    python = next(
-        (
-            c
-            for c in ("/usr/bin/python3", shutil.which("python3.9") or "")
-            if c and Path(c).exists() and subprocess.run([c, "-c", "import sys; sys.exit(sys.version_info[:2] != (3, 9))"], check=False).returncode == 0
-        ),
-        None,
-    )
-    if python is None:
-        pytest.skip("no Python 3.9 on this machine")
     script = (
         "import importlib.util, sys\n"
         "spec = importlib.util.spec_from_file_location('d', sys.argv[1]); d = importlib.util.module_from_spec(spec); sys.modules['d'] = d; spec.loader.exec_module(d)\n"
@@ -995,7 +983,7 @@ def test_runs_under_a_real_python_3_9():
         "    report = d.decide(**dict(base, **extra))\n"
         "    print(report.verdict, len(d.render(report)))\n"
     )
-    proc = subprocess.run([python, "-I", "-c", script, dnscheck.__file__], capture_output=True, text=True, check=False)
+    proc = subprocess.run([python_3_9, "-I", "-c", script, dnscheck.__file__], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert [line.split()[0] for line in proc.stdout.splitlines()] == ["WARN", "WARN", "OK", "FAIL"]
-    assert subprocess.run([python, "-I", dnscheck.__file__, "--help"], capture_output=True, check=False).returncode == 0
+    assert subprocess.run([python_3_9, "-I", dnscheck.__file__, "--help"], capture_output=True, check=False).returncode == 0
