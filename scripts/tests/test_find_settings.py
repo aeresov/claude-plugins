@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Where the plugins look for a project's `.claude/<plugin>.local.md`, against real git repositories.
 
-openvpn-on-demand and mysql-client each ship the script, because a plugin is installed on its own."""
+Each plugin that needs the script ships it, because a plugin is installed on its own."""
 
 import ast
 import os
@@ -15,9 +15,12 @@ ROOT = Path(__file__).resolve().parents[2]
 COPIES = {
     "openvpn-on-demand": ROOT / "plugins/openvpn-on-demand/servers/openvpn/src/openvpn_mcp/find_settings.py",
     "mysql-client": ROOT / "plugins/mysql-client/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/find_settings.py",
+    "gitlab-client": ROOT / "plugins/gitlab-client/scripts/gitlab-client/src/gitlab_client/find_settings.py",
 }
 PLUGIN = "mysql-client"
 SCRIPT = COPIES[PLUGIN]
+# The scripts run under the host's python3, which can be older than the one that runs these tests.
+PYTHON = os.environ.get("HOST_PYTHON", sys.executable)
 
 
 class FindSettingsTests(unittest.TestCase):
@@ -55,7 +58,7 @@ class FindSettingsTests(unittest.TestCase):
         return path
 
     def run_script(self, cwd, *args, script=SCRIPT):
-        return subprocess.run([sys.executable, str(script), *(args or (PLUGIN,))], cwd=cwd, env=self.env, capture_output=True, text=True)
+        return subprocess.run([PYTHON, str(script), *(args or (PLUGIN,))], cwd=cwd, env=self.env, capture_output=True, text=True)
 
     def assert_found(self, cwd, project, ignored="no"):
         result = self.run_script(cwd)
@@ -67,8 +70,8 @@ class FindSettingsTests(unittest.TestCase):
         folders = ", ".join(map(str, searched))
         self.assertEqual((result.returncode, result.stdout), (1, f"none: no .claude/{PLUGIN}.local.md in {folders}\nnew={new}\n"), result.stderr)
 
-    def test_both_copies_are_the_same_and_each_finds_its_own_file(self):
-        self.assertEqual(*(path.read_text() for path in COPIES.values()))
+    def test_the_copies_are_the_same_and_each_finds_its_own_file(self):
+        self.assertEqual(len({path.read_text() for path in COPIES.values()}), 1)
         top = self.repo()
         for plugin, script in COPIES.items():
             self.settings(top, plugin)
@@ -197,7 +200,7 @@ class FindSettingsTests(unittest.TestCase):
             self.skipTest("this file system takes UTF-8 names only")
         self.settings(top / name)
         self.env["PYTHONIOENCODING"] = "utf-8:strict"  # what Python uses in a UTF-8 locale
-        result = subprocess.run([sys.executable, str(SCRIPT), PLUGIN], cwd=top / name, env=self.env, capture_output=True)
+        result = subprocess.run([PYTHON, str(SCRIPT), PLUGIN], cwd=top / name, env=self.env, capture_output=True)
         self.assertEqual((result.returncode, result.stdout.splitlines()[:1]), (0, [b"project=" + os.fsencode(top / name)]), result.stderr)
 
     def test_failing_to_look_is_not_the_same_as_finding_nothing(self):
@@ -205,7 +208,7 @@ class FindSettingsTests(unittest.TestCase):
         gone = self.base / "gone"
         gone.mkdir()
         code = "import os, runpy, sys; os.rmdir(os.getcwd()); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
-        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT), PLUGIN], cwd=gone, env=self.env, capture_output=True, text=True)
+        result = subprocess.run([PYTHON, "-c", code, str(SCRIPT), PLUGIN], cwd=gone, env=self.env, capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("could not look for the settings file", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -226,6 +229,16 @@ class FindSettingsTests(unittest.TestCase):
         self.assert_none(sub / "svc", [sub / "svc", sub], new=sub)
         self.settings(sub)
         self.assert_found(sub / "svc", sub)
+
+    def test_a_worktree_of_a_submodule_uses_the_submodules_file(self):
+        top, other = self.repo(), self.repo("other")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(other), "libs/sub", cwd=top)
+        sub = top / "libs/sub"
+        tree = self.worktree(sub)
+        self.settings(top)  # another repository's
+        self.assert_none(tree / "svc", [tree / "svc", tree, sub / "svc", sub], new=sub)
+        self.settings(sub)
+        self.assert_found(tree / "svc", sub)
 
     def test_the_file_is_never_printed(self):
         top = self.repo()

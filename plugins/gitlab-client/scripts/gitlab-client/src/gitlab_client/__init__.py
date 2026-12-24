@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """gitlab-client — a small GitLab REST v4 client for the gitlab-client plugin."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

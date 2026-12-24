@@ -14,7 +14,7 @@ The examples show the output flags. What the safety perimeter asks for on every 
 | `--batch` / `-B`                  | TSV: tab-separated, one row per line, headers on row 1        | Parsing in shell / `awk` / `jq`-via-pipe         |
 | `--batch --skip-column-names`     | TSV without the header row                                    | Pure data streams; column names already known    |
 | `--batch --raw` / `-B -r`         | TSV with NO escaping of special chars                         | Only when values can't contain tabs/newlines     |
-| `--vertical` / `-E` or `\G`       | One column per line, "asterisk" row separators                | Wide rows, single-row inspection, `EXPLAIN`      |
+| `--vertical` / `-E`               | One column per line, "asterisk" row separators                | Wide rows, single-row inspection, `EXPLAIN`      |
 | `--xml`                           | XML envelope                                                  | Rare — only for tools that demand it             |
 | `--html`                          | HTML table                                                    | Rarer — emailable result sets                    |
 | `--silent` / `-s`                 | One `-s`: drop "Welcome" + timing. Two `-s`s: drop column sep | Cleaner script output                            |
@@ -43,16 +43,13 @@ mysql --login-path=prod-reader -BN -e \
 
   Pull it with `mysql -BNr -e "..." | jq .` (double quotes or a heredoc, because the SQL contains single quotes). The `-r` matters: without it `--batch` escapes the backslashes of the JSON a second time, so a quote, backslash, tab or newline in the data breaks the JSON or changes the value. Here `--raw` is safe, since JSON never contains a raw tab or newline.
 
-## Vertical mode (`-E` / `\G`)
-
-Two equivalent ways:
+## Vertical mode (`-E`)
 
 ```bash
-mysql --login-path=prod-reader --vertical -e "SHOW CREATE TABLE orders"
-mysql --login-path=prod-reader -e "SHOW CREATE TABLE orders\G"   # \G terminator instead of ;
+mysql --login-path=prod-reader -E -e "SHOW CREATE TABLE orders"
 ```
 
-`\G` is per-statement; `--vertical` is per-session. Use `\G` when only the last statement should be vertical (very common for `EXPLAIN\G`, `SHOW STATUS\G`).
+`-E` (`--vertical`) works in every client. Don't end a statement with `\G` instead: MySQL's client from 9.4 on has its backslash commands switched off, and the call fails with `Unknown command '\G'`. `--commands` switches them on again, but older clients and MariaDB's don't know that option. `-E` applies to the whole call, so when only one of several statements should be vertical, give it a call of its own, with the `SET` lines it needs in front.
 
 ## Encoding
 

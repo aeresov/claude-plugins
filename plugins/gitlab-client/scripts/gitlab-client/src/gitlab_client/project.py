@@ -73,11 +73,6 @@ def git_output(args: list[str], cwd: Path, run: Runner = subprocess.run) -> str 
     return out if proc.returncode == 0 and out else None
 
 
-def git_toplevel(cwd: Path, run: Runner = subprocess.run) -> Path | None:
-    out = git_output(["rev-parse", "--show-toplevel"], cwd, run)
-    return Path(out) if out else None
-
-
 def git_remote_url(cwd: Path, remote: str = "origin", run: Runner = subprocess.run) -> str | None:
     return git_output(["remote", "get-url", remote], cwd, run)
 

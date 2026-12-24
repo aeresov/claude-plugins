@@ -15,12 +15,13 @@ Exit 0, found:  project=<folder>             run the file's commands there
                 ignored=<answer>             does git ignore the file: yes, no, tracked (it gets committed whatever
                                              .gitignore says), or unknown (no repository, or no git)
 Exit 1, none:   none: <where it looked>
-                new=<folder>                 a file here is found from every subfolder and worktree
+                new=<folder>                 a file here is found from every subfolder and worktree (without a main
+                                             checkout, as with a bare repository, only from this worktree)
 Exit 2:         it could not look; the reason is on stderr
 
-The file itself is not read. mysql-client and openvpn-on-demand ship the same copy, because each plugin is installed on
-its own; scripts/tests/test_find_settings.py compares and tests them. Runs under the host's `python3`: stdlib only, and
-nothing newer than 3.8.
+The file itself is not read. mysql-client, openvpn-on-demand and gitlab-client (whose `gl` imports `search`) ship the
+same copy, because each plugin is installed on its own; scripts/tests/test_find_settings.py compares and tests them. Runs
+under the host's `python3`: stdlib only, and nothing newer than 3.8.
 """
 
 from __future__ import annotations
@@ -53,10 +54,21 @@ def checkouts(cwd: Path) -> list[Path]:
     if top is None or top not in (cwd, *cwd.parents):
         return []
     first = git(cwd, "worktree", "list", "--porcelain")[1].partition("\n")[0]
-    main = Path(os.path.realpath(first[len("worktree ") :]))
-    # For a submodule and a bare or split repository git names the repository folder here, which is no checkout, and the
-    # main checkout can belong to somebody else than the worktree. Asking git about that folder itself settles both.
-    return [top, main] if first and main != top and toplevel(main) == main else [top]
+    # For a submodule git names the repository folder inside the superproject here, whose settings lead to the main
+    # checkout. A bare or split repository has none, and one that belongs to somebody else than the worktree doesn't count.
+    # Asking git about the folder it named settles all three.
+    main = toplevel(Path(first[len("worktree ") :])) if first else None
+    return [top, main] if main and main != top else [top]
+
+
+def search(cwd: Path) -> tuple[list[Path], Path]:
+    """The folders to look in, the first file wins, and the one where a new file is found from all of them."""
+    tops = checkouts(cwd)
+    folders = [cwd]
+    for top in tops:
+        here = top / cwd.relative_to(tops[0])
+        folders += [f for f in (here, *here.parents) if f not in folders and top in (f, *f.parents)]
+    return folders, (tops or [cwd])[-1]
 
 
 def ignored(folder: Path, name: str) -> str:
@@ -71,17 +83,12 @@ def main(args: list[str]) -> int:
         print("usage: find_settings.py <plugin>", file=sys.stderr)
         return 2
     name = f".claude/{args[0]}.local.md"
-    cwd = Path.cwd()
-    tops = checkouts(cwd)
-    folders = [cwd]
-    for top in tops:
-        here = top / cwd.relative_to(tops[0])
-        folders += [f for f in (here, *here.parents) if f not in folders and top in (f, *f.parents)]
+    folders, new = search(Path.cwd())
     for folder in folders:
         if os.path.isfile(folder / name):
             print(f"project={folder}\nsettings={folder / name}\nignored={ignored(folder, name)}")
             return 0
-    print(f"none: no {name} in {', '.join(map(str, folders))}\nnew={(tops or [cwd])[-1]}")
+    print(f"none: no {name} in {', '.join(map(str, folders))}\nnew={new}")
     return 1
 
 

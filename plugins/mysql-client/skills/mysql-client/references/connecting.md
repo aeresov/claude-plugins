@@ -4,12 +4,14 @@ How to authenticate to MySQL/MariaDB without ever putting a password on the comm
 
 ## The four credential sources `mysql` reads
 
-`mysql` looks for credentials in this order. The first one that matches wins for any given option.
+`mysql` reads all of them, in this order, and for any given option **the last one wins**. An option on the command line beats them all.
 
-1. **`--login-path=<name>`** — encrypted file at `~/.mylogin.cnf`, managed by `mysql_config_editor`. **MySQL only**; MariaDB packages don't ship `mysql_config_editor`.
-2. **`--defaults-file=<path>`** / **`--defaults-extra-file=<path>`** — explicit option file. `--defaults-file` *replaces* the default search path; `--defaults-extra-file` *adds* to it.
+1. **`/etc/mysql/my.cnf` and friends** — system-wide. Usually empty of credentials.
+2. **`--defaults-extra-file=<path>`** — an option file of your own on top of the system-wide ones. `~/.my.cnf` is read after it and wins.
 3. **`~/.my.cnf`** — per-user default. Sections: `[client]` (read by every client), `[mysql]` (the CLI only), `[mysqldump]`, etc.
-4. **`/etc/mysql/my.cnf` and friends** — system-wide. Usually empty of credentials.
+4. **`~/.mylogin.cnf`** — encrypted, managed by `mysql_config_editor`. **MySQL only**; MariaDB's client ignores the file, and its packages don't ship `mysql_config_editor`. `--login-path=<name>` picks an entry. Its `[client]` and `[mysql]` entries, which `mysql_config_editor set` writes without `--login-path`, apply to every call.
+
+**`--defaults-file=<path>`** is read *instead of* 1–3, but not of 4: with a `[client]` entry in `~/.mylogin.cnf`, the query goes to the server stored there and not to the one in your file, without a word. Put `MYSQL_TEST_LOGIN_FILE=/dev/null` in front of a `--defaults-file` call where that file exists; every client accepts it. (`--no-login-paths` does the same, but only MySQL 8.4 and later know it, and never use either with `--login-path`.)
 
 `-p<password>` on the command line is **never** acceptable — visible to anyone who can `ps`, logged by audit systems, saved in shell history.
 
@@ -97,13 +99,13 @@ password="$pw"
 [mysql]
 init-command="SET SESSION TRANSACTION READ ONLY"
 EOF
-mysql --defaults-file="$secret" --safe-updates -e 'SELECT 1'
+MYSQL_TEST_LOGIN_FILE=/dev/null mysql --defaults-file="$secret" --safe-updates -e 'SELECT 1'
 rm -f "$secret"
 ```
 
 Quote and escape the password as shown: unquoted, a `#` starts a comment, and the login fails with a shortened password (`Access denied`). Where the secret store holds a whole `mysql://` URL, let the bundled converter write the file instead ([`local-settings.md`](local-settings.md)).
 
-`--defaults-file` *replaces* the search path — your `~/.my.cnf` is ignored. Use `--defaults-extra-file` if you want it to layer on top instead.
+`--defaults-file` *replaces* the option files — your `~/.my.cnf` is ignored, but [`~/.mylogin.cnf` is not](#the-four-credential-sources-mysql-reads). `--defaults-extra-file` keeps them all, and `~/.my.cnf` wins over it.
 
 ## Sockets vs TCP
 

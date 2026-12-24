@@ -32,7 +32,7 @@ from .errors import ConfigError
 
 KNOWN_KEYS = ("url", "token_cmd", "project")
 USER_FILE = Path(".claude") / "gitlab-client.local.md"  # relative to $HOME
-PROJECT_FILE = Path(".claude") / "gitlab-client.local.md"  # relative to the repo root
+PROJECT_FILE = Path(".claude") / "gitlab-client.local.md"  # relative to a folder of the project: find_settings.search
 # A checkout's own file must not choose where the user's token goes or what runs to fetch it:
 # `url` alone would send the user-level token to that host, and `token_cmd` would run inside gl,
 # out of sight of Claude Code's per-command permission prompt.
@@ -87,7 +87,7 @@ def _stderr_warn(message: str) -> None:
 
 
 def read_file_settings(path: Path, warn: Warn = _stderr_warn) -> dict[str, str]:
-    if not path.is_file():
+    if not os.path.isfile(path):  # unlike Path.is_file, also for a folder that can't be looked into
         return {}
     data = parse_frontmatter(path.read_text(encoding="utf-8"))
     for key in data:
@@ -144,7 +144,9 @@ def load_settings(
 ) -> Settings:
     user_path = home / USER_FILE
     project_path = cwd / PROJECT_FILE
-    project_file = read_file_settings(project_path, warn)
+    # The two have the same name, so in a home folder, or anywhere below one that is a git repository, this is the user file.
+    same = os.path.realpath(project_path) == os.path.realpath(user_path)
+    project_file = {} if same else read_file_settings(project_path, warn)
     for key in PROJECT_FILE_IGNORED:
         if project_file.pop(key, None) is not None:
             warn(f"gl: warning: {project_path}: '{key}' ignored — a project file may only set 'project'")

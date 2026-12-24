@@ -95,7 +95,14 @@ project: platform/backend/api
 ---
 ```
 
-Must be gitignored — `gitlab-client-setup` adds `.claude/*.local.md` to `.gitignore` when it writes one.
+Where `gl` looks for it, the first file wins:
+
+1. The current folder, then its parents up to the top of the checkout. So a folder of a monorepo can pin a project of its own.
+2. In a git worktree without one: the same folders of the repository's main checkout. git doesn't copy ignored files into a worktree, so one file in the main checkout serves them all. The worktrees of a bare repository have no main checkout to fall back on: there each needs a file of its own. (Up to 0.4.0 `gl` read only the top of the current checkout; in a worktree it fell back to `origin`, which can be another project.)
+
+Without git, or in a repository git refuses because it belongs to another user, only the current folder counts.
+
+Must be gitignored — `gitlab-client-setup` adds `.claude/*.local.md` to the `.gitignore` beside the `.claude` folder when it writes one.
 
 ## Token scopes
 

@@ -161,10 +161,11 @@ class RecipeTests(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_PLUGIN_ROOT"):
             self.env.pop(key, None)
-        self.env["XDG_RUNTIME_DIR"] = str(self.directory)
+        self.env["XDG_RUNTIME_DIR"] = self.env["HOME"] = str(self.directory)
+        self.env.pop("MYSQL_TEST_LOGIN_FILE", None)
 
-    def recipe(self, plugin, skill, placeholder, command):
-        text = (ROOT / "plugins" / plugin / "skills" / skill / "SKILL.md").read_text()
+    def recipe(self, plugin, skill, placeholder, command, document=None):
+        text = (ROOT / "plugins" / plugin / (document or f"skills/{skill}/SKILL.md")).read_text()
         block = next(block for block in re.findall(r"```bash\n(.*?)\n\s*```", text, re.S) if placeholder in block)
         self.project = self.directory / "it is a project"  # the folder whose .claude/ holds the settings file
         self.project.mkdir(exist_ok=True)
@@ -175,17 +176,20 @@ class RecipeTests(unittest.TestCase):
     def run_recipe(self, recipe):
         return subprocess.run(["bash", "-c", recipe], cwd=self.directory, env=self.env, capture_output=True, text=True)
 
-    def mysql_recipe(self, command):
-        return self.recipe("mysql-client", "mysql-client", "<connection_cmd>", command)
+    def mysql_recipe(self, command, document=None):
+        return self.recipe("mysql-client", "mysql-client", "{ <connection_cmd> ; }", f"{{ {command} ; }}", document)
+
+    def fields(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
     def test_mysql_files_are_private_distinct_and_do_not_print_credentials(self):
         recipe = self.mysql_recipe("printf '%s' 'mysql://reader:test-password@localhost/demo'")
         results = [self.run_recipe(recipe), self.run_recipe(recipe)]
         paths = []
         for result in results:
-            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("test-password", result.stdout + result.stderr)
-            path = Path(result.stdout.strip().removeprefix("cnf="))
+            path = Path(self.fields(result)["cnf"])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             paths.append(path)
         self.assertNotEqual(*paths)
@@ -202,11 +206,10 @@ class RecipeTests(unittest.TestCase):
         command = "echo note >&2; cat url.txt | tr -d '\\n'"
         recipe = self.mysql_recipe(command)
         (self.project / "url.txt").write_text("mysql://reader:test-password@db.example/demo\n")
-        result = self.run_recipe(recipe + "\npwd")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        path, cwd = result.stdout.splitlines()
-        self.assertIn("host=db.example", Path(path.removeprefix("cnf=")).read_text())
-        self.assertEqual(cwd, os.path.realpath(self.directory), "the shell itself must stay where it was")
+        result = self.run_recipe(recipe + '\necho "cwd=$PWD"')
+        fields = self.fields(result)
+        self.assertIn("host=db.example", Path(fields["cnf"]).read_text())
+        self.assertEqual(fields["cwd"], os.path.realpath(self.directory), "the shell itself must stay where it was")
         self.assertEqual(result.stderr, "")
 
     def test_a_cd_that_prints_does_not_end_up_in_the_output(self):
@@ -218,9 +221,37 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(mysql.returncode, 0, mysql.stderr)
         vpn = self.recipe("openvpn-on-demand", "vpn-on-demand", "<provision-cmd>", "printf client")
         vpn = self.run_recipe(noisy + vpn)
-        self.assertEqual(vpn.returncode, 0, vpn.stderr)
-        fields = dict(line.split("=", 1) for line in vpn.stdout.splitlines())
-        self.assertEqual(Path(fields["ovpn"]).read_text(), "client")
+        self.assertEqual(Path(self.fields(vpn)["ovpn"]).read_text(), "client")
+
+    def test_mysql_call_keeps_the_users_login_file_out(self):
+        # MySQL's client reads ~/.mylogin.cnf after --defaults-file, so a login stored there took the query to another
+        # server. The guard is a variable in front, which a permission rule for `mysql` doesn't match: only where needed.
+        client = self.directory / "bin/mysql"
+        client.parent.mkdir()
+        client.write_text('#!/bin/sh\necho "login=$MYSQL_TEST_LOGIN_FILE"; echo "args=$*"\n')
+        client.chmod(0o755)
+        self.env["PATH"] = f"{client.parent}:{self.env['PATH']}"
+        login = self.directory / ".mylogin.cnf"
+        elsewhere = self.directory / "elsewhere"
+        elsewhere.write_text("x")
+
+        def call(document):
+            fields = self.fields(self.run_recipe(self.mysql_recipe("echo mysql://reader:pw@h/d", document)))
+            seen = self.fields(self.run_recipe(fields["call"] + " -e 'SELECT 1'"))
+            self.assertEqual(seen["args"], f"--defaults-file={fields['cnf']} --safe-updates -e SELECT 1")
+            return seen["login"]
+
+        for document in ("skills/mysql-client/SKILL.md", "setup-checklist.md"):
+            with self.subTest(document=document):
+                self.assertEqual(call(document), "")
+                login.touch()  # empty, as `mysql_config_editor reset` leaves it
+                self.assertEqual(call(document), "")
+                login.write_text("x")
+                self.assertEqual(call(document), "/dev/null")
+                login.unlink()
+                self.env["MYSQL_TEST_LOGIN_FILE"] = str(elsewhere)
+                self.assertEqual(call(document), "/dev/null")
+                del self.env["MYSQL_TEST_LOGIN_FILE"]
 
     def test_mysql_command_does_not_run_elsewhere_when_that_folder_is_gone(self):
         recipe = self.mysql_recipe("touch ran; printf '%s' 'mysql://reader:pw@h/d'")

@@ -4,9 +4,10 @@ on:
   push:            # every branch, so work in progress is verified before it reaches a PR or main
   pull_request:
 
-# One run per ref: a rapid follow-up push supersedes the run still going.
+# One run per ref: a rapid follow-up push supersedes the run still going. Not on main, where each push
+# is checked for new versions against the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -14,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the version check compares with main
 
       # The Claude Code CLI needs Node >= 22; on an older Node, npm quietly installs the last
       # release that still supported it, so CI would validate with a stale CLI.
@@ -48,11 +51,25 @@ jobs:
       - name: Check shared Claude and Codex package metadata
         run: ./scripts/check-version-sync.sh
 
-      - name: Test marketplace validation and portable credential recipes
-        run: python3 -m unittest discover -s scripts/tests -v
-
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
+
+      # Some scripts run under the user's own python3: 3.9 on Amazon Linux 2023. The tests that need a
+      # real one, and those that need the pytest-httpchain package, fail in CI when it is missing.
+      - name: Install Python 3.9 and the documented pytest-httpchain
+        run: |
+          set -euo pipefail
+          uv python install 3.9
+          python3.9 --version
+          version=$(cd scripts/tests && python3 -c 'from test_httpchain_workflow import documented_version; print(*documented_version(), sep=".")')
+          uv venv --python 3.13 "$RUNNER_TEMP/httpchain"
+          uv pip install --python "$RUNNER_TEMP/httpchain/bin/python" "pytest-httpchain==$version.*"
+          echo "HTTPCHAIN_TEST_PYTHON=$RUNNER_TEMP/httpchain/bin/python" >> "$GITHUB_ENV"
+
+      - name: Test the checkers, the portable recipes and the shared scripts
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          HOST_PYTHON=$(command -v python3.9) python3 -m unittest scripts/tests/test_find_settings.py
 
       # Runs each project's own `make check` — ruff, ruff format --check, ty, pytest — so the
       # local gate and CI are the same command by construction and cannot drift apart.
@@ -81,3 +98,55 @@ jobs:
           if [ "$found" -eq 0 ]; then
             echo "No in-tree Python projects found."
           fi
+
+      # Last, and also after a failure: work that has no new version yet still gets all the results above.
+      - name: Check that every changed plugin has a new version
+        if: ${{ !cancelled() }}
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=origin/main
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            # main before this push. After a force-push the clone doesn't have that commit.
+            git cat-file -e "$BEFORE^{commit}" || git fetch --quiet origin "$BEFORE" || BEFORE=HEAD^
+            base=$BEFORE
+          fi
+          scripts/check-version-bump.py "$base"
+
+  # The rest of the openvpn-on-demand suite runs on fakes. This opens real tunnels to a local server.
+  live-tunnel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: openvpn2
+            os: ubuntu-24.04    # OpenVPN 2.6, the version this backend supports; 26.04 has 2.7
+            packages: openvpn
+          - backend: openvpn3
+            os: ubuntu-26.04    # the first runner with openvpn3; its OpenVPN 2 is only the server here
+            packages: openvpn openvpn3-client python3-dbus
+    name: live-tunnel (${{ matrix.backend }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install ${{ matrix.backend }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends ${{ matrix.packages }} >/dev/null
+
+      - name: Connect, use the tunnel, disconnect
+        working-directory: plugins/openvpn-on-demand/servers/openvpn
+        env:
+          OPENVPN_OD_LIVE: ${{ matrix.backend }}
+        run: |
+          uv sync --locked --group dev --quiet
+          uv run --frozen pytest -q tests/test_live.py
+
+      - name: Show what the VPN client logged
+        if: failure()
+        run: sudo journalctl --no-pager --output short-precise --since -10min | grep -iE 'openvpn|ovpn|tun[0-9]|netcfg' | tail -n 200

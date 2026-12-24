@@ -7,13 +7,13 @@ Resolve `../..` from this SKILL.md's directory to the absolute plugin root. Subs
 
 In Codex, select `$gitlab-client:gitlab-client-setup` or `$gitlab-client:gitlab-client-doctor`. In Claude Code, the equivalent commands are `/gitlab-client:setup` and `/gitlab-client:doctor`.
 
-You are running `gitlab-client-doctor`: a health check. Write no files, dispatch no agent, make no write calls. Checks 1–3 and 8 are static. Checks 4–7 are **live** — they run `<plugin-root>/scripts/gl`, which runs the user's `token_cmd` internally and calls `GET /metadata`, `GET /personal_access_tokens/self`, and `GET /projects/:path`. Those calls need network access to the instance, and `token_cmd` may need the user's keychain or home directory: follow the host client's approval policy for them (each may prompt once — that is expected). A Keeper Commander `token_cmd` also writes Commander's data directory or keychain on every run; when the user keeps the token in Keeper, grant that write before check 4, or the check can pass and leave Commander's next sign-in broken. The settings files are inspected with `grep` probes that print key names only (see the checklist) so a `token_cmd` never enters the transcript; the only file you read is `.gitignore`.
+You are running `gitlab-client-doctor`: a health check. Write no files, dispatch no agent, make no write calls. Checks 1–3 and 8 are static. Checks 4–7 are **live** — they run `<plugin-root>/scripts/gl`, which runs the user's `token_cmd` internally and calls `GET /metadata`, `GET /personal_access_tokens/self`, and `GET /projects/:path`. Those calls need network access to the instance, and `token_cmd` may need the user's keychain or home directory: follow the host client's approval policy for them (each may prompt once — that is expected). A Keeper Commander `token_cmd` also writes Commander's data directory or keychain on every run; when the user keeps the token in Keeper, grant that write before check 4, or the check can pass and leave Commander's next sign-in broken. The settings files are inspected with `grep` probes that print key names only (see the checklist) so a `token_cmd` never enters the transcript; the only file you may read is `.gitignore`.
 
 ## Steps
 
 1. Read the shared checklist at `<plugin-root>/setup-checklist.md` — it defines checks 1–8 with exact commands and remediation text.
 
-2. Run checks **1–8 in order** from the project root:
+2. Run checks **1–8 in order** from the project:
    - 1 `python3` ≥ 3.9
    - 2 user settings file present (`n/a` when `GITLAB_CLIENT_URL` + `GITLAB_CLIENT_TOKEN` are both exported)
    - 3 settings valid (SKIP if 2 failed; `n/a` when env-only — then 4–7 still run)
@@ -25,7 +25,7 @@ You are running `gitlab-client-doctor`: a health check. Write no files, dispatch
 
    **Never print a token.** `gl` doesn't either; if you ever see one in output, stop and tell the user their `token_cmd` is misconfigured (it should print only to stdout, and `gl` swallows stdout).
 
-3. Print one line per check:
+3. Print one line per check. If the project file is outside the current folder, add its path to line 8:
    ```
    PASS  1. python3 3.9.25
    PASS  2. user settings file present

@@ -30,6 +30,7 @@ Claude registers the named subagent described below. Codex reads the same proced
 ## Prerequisites
 
 - The `mysql` CLI binary on `PATH`. Debian/Ubuntu: `apt install mysql-client` (or `default-mysql-client` / `mariadb-client`).
+- For [connection discovery](#connection-discovery-optional): `python3` 3.9 or newer on `PATH` (Amazon Linux 2023's will do; no packages, no venv).
 - A way to authenticate that doesn't put the password on the command line. Pick one:
   - **MySQL** — a login-path: `mysql_config_editor set --login-path=<name> --host=<h> --user=<u> --password` (prompts).
   - **MySQL or MariaDB** — a `~/.my.cnf` with a `[client]` section (chmod 600).
@@ -40,7 +41,7 @@ See [`skills/mysql-client/references/connecting.md`](skills/mysql-client/referen
 
 ## Connection discovery (optional)
 
-`/mysql-client:setup` configures this interactively — it asks where the project's connection URL comes from, writes `.claude/mysql-client.local.md`, and updates `.gitignore`. Or drop the file in by hand: a `connection_cmd` frontmatter field whose stdout is a `mysql://` (or `mariadb://`) URL — a build target, a vault read, AWS Secrets Manager, SOPS, 1Password. The plugin runs the command, converts the URL to an option file with its bundled converter, writes it to a mode-600 file at a unique temporary path in a private directory (`$XDG_RUNTIME_DIR/mysql-client/`, or `~/.cache/mysql-client/` where that isn't set), runs `mysql --defaults-file=<that file>`, and deletes it after the turn. The URL — password and all — never enters the conversation transcript.
+`/mysql-client:setup` configures this interactively — it asks where the project's connection URL comes from, writes `.claude/mysql-client.local.md`, and updates `.gitignore`. Or drop the file in by hand: a `connection_cmd` frontmatter field whose stdout is a `mysql://` (or `mariadb://`) URL — a build target, a vault read, AWS Secrets Manager, SOPS, 1Password, or a private file that holds the URL. The plugin runs the command, converts the URL to an option file with its bundled converter, writes it to a mode-600 file at a unique temporary path in a private directory (`$XDG_RUNTIME_DIR/mysql-client/`, or `~/.cache/mysql-client/` where that isn't set), runs `mysql --defaults-file=<that file>`, and deletes it after the turn. The URL — password and all — never enters the conversation transcript, also when you wrote it into the settings file itself (from 0.8.0; before, the assistant read that line).
 
 Minimum file:
 
@@ -111,7 +112,7 @@ Loaded on demand by the assistant as each step requires:
 - The skill **opens every session read-only** (`SET SESSION TRANSACTION READ ONLY`, from 0.6.0), so the server itself rejects data and schema changes, including ones hidden in a function or procedure. It does not cover `KILL`, `SET GLOBAL`, `FLUSH`, `RESET`, replication commands or `SELECT … INTO OUTFILE`, and a few MySQL-compatible services ignore it (Vitess, PlanetScale); the probe reports that. One warning: MySQL 8.0 and later have a bug that crashes the server when `SET DEFAULT ROLE` or `ALTER USER … DEFAULT ROLE` runs in a read-only session. The skill never sends these unless you confirm them, and then it switches the session back first; don't paste them into a session it opened.
 - The skill **sets `--safe-updates` / `sql_safe_updates` on every session.** Even if you somehow bypassed the read-only stance, accidental WHERE-less `UPDATE`/`DELETE` is server-rejected.
 - The subagent has no `Edit`, `Write` or `Agent` tools, but it does have `Bash`, so its refusal to write is instruction-level, and so is leaving the read-only session on. Use a read-only database user for real enforcement.
-- When `.claude/mysql-client.local.md` is in play, `connection_cmd`'s output (a URL) is piped through the bundled converter into a mode-600 file at a unique temporary path in a private per-user directory, and **never enters the conversation transcript**. The file is deleted at the end of every turn; an interrupted turn can leave its file behind; remove only that retained path, taking care not to delete credentials used by another chat.
+- When `.claude/mysql-client.local.md` is in play, `connection_cmd`'s output (a URL) is piped through the bundled converter into a mode-600 file at a unique temporary path in a private per-user directory, and **never enters the conversation transcript**. A URL written into the settings file stays out of it as well: a bundled script hands the assistant the command without the password. The file is deleted at the end of every turn; an interrupted turn can leave its file behind; remove only that retained path, taking care not to delete credentials used by another chat.
 
 ## Troubleshooting
 
@@ -119,6 +120,8 @@ Loaded on demand by the assistant as each step requires:
 - **The skill didn't fire when I expected.** Re-phrase the request to include a concrete MySQL trigger phrase (`mysql`, `EXPLAIN`, `SELECT`, schema name). The skill's description prioritises specificity over breadth.
 - **The skill fired on something I wanted handled in plain Bash.** Tell Claude to skip the skill for this turn ("just run the literal command I wrote, don't engage the mysql-client skill").
 - **`mysql_config_editor: command not found`.** You're on a MariaDB-only system (MariaDB ships no equivalent). Use `~/.my.cnf` with `chmod 600` instead.
+- **Queries reach another server or user than the URL says.** MySQL's client reads `~/.mylogin.cnf` last, even with `--defaults-file`, and a login stored without `--login-path` applies to every call. From 0.8.0 the calls that use the settings file start with `MYSQL_TEST_LOGIN_FILE=/dev/null` when you have such a file. A permission rule like `Bash(mysql *)` doesn't match those, so you may be asked again.
+- **`ERROR … Unknown command '\G'`.** MySQL's client from 9.4 on. Use `-E` (`--vertical`), which every client knows.
 - **`localhost:<port>` reaches the wrong server, or `Can't connect … through socket`.** `mysql` takes `localhost` to mean the local Unix socket and ignores the port. From 0.5.4 a `connection_cmd` URL with `localhost` and a port connects over TCP; on a command line of your own use `127.0.0.1` or `--protocol=TCP`.
 - **`mysql: unknown variable 'ssl-mode=…'`.** The `mysql` client is MariaDB's, which has no `--ssl-mode` (Amazon Linux 2023 packages only that client). From 0.5.2 the URL converter writes MariaDB's own options; in an option file of your own use `ssl` / `ssl-verify-server-cert`.
 - **`ERROR 1792 … Cannot execute statement in a READ ONLY transaction`.** From 0.6.0 every session is read-only, and the statement writes, or is an `EXPLAIN` of one that does. That is intended. If you want the assistant to run it anyway, confirm that one statement and it lifts the restriction for that call only.

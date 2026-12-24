@@ -16,9 +16,11 @@ Plugins:
 
 For every plugin, update both manifests and both catalogs together. `name`, `description` and `version` must agree; the portable manifest also carries the license. Python project versions track their plugin, with lockfiles refreshed after a bump. `scripts/check-version-sync.sh` enforces those identities, onboarding/reference paths and the parity of MCP launch files.
 
+**A change that reaches users needs a new version**, or installed copies never get it. `scripts/check-version-bump.py` compares with `main` and names what changed; tests, `CLAUDE.md` files and the development setup of the script projects don't count.
+
 Shared setup/doctor instructions live in `skills/<plugin-name>-setup/SKILL.md` and `skills/<plugin-name>-doctor/SKILL.md`. Claude's `commands/*.md` are thin wrappers retaining Claude-specific permissions. Their `allowed-tools` skip the permission prompt, so grant exact commands. `scripts/check-marketplaces.py` refuses every wildcard except after `test -f`/`-d`/`-n`/`-x`, `grep`, `git remote get-url` and the plugin's own scripts: `python3 -c *`, `sed -n *` and `sort *` each run or overwrite anything. An exact command must not load code from the project either (`python3 -I -c …`, not `python3 -c 'import …'`). Shared multi-step procedures live beside the main skill in `references/`; Claude's `agents/*.md` wrap them, and Codex delegates them when available or runs them inline. Keep host-specific model/tool names out of shared procedures.
 
-Both clients deliberately reuse gitignored `.claude/*.local.md` settings. `mysql-client` and `openvpn-on-demand` find theirs from subfolders and git worktrees with identical copies of `find_settings.py` (`scripts/tests/test_find_settings.py` compares them), and run the commands in it from the folder it belongs to. Resolve helper paths from the installed skill's location, never the current project's plugin clone or an assumed shell variable. Retain unique temporary-file paths explicitly across shell calls and clean up only the workflow's own files.
+Both clients deliberately reuse gitignored `.claude/*.local.md` settings. `mysql-client`, `openvpn-on-demand` and `gitlab-client` find theirs from subfolders and git worktrees with identical copies of `find_settings.py` (`scripts/tests/test_find_settings.py` compares them). The first two run the commands in it from the folder it belongs to; `gitlab-client` takes only a project from it. Resolve helper paths from the installed skill's location, never the current project's plugin clone or an assumed shell variable. Retain unique temporary-file paths explicitly across shell calls and clean up only the workflow's own files.
 
 ## Commands
 
@@ -28,6 +30,7 @@ No build step. The repo-wide gates (mirrored by `.github/workflows/validate.yml`
 claude plugin validate .                  # validate marketplace.json
 claude plugin validate plugins/<name>     # validate a plugin's plugin.json
 scripts/check-version-sync.sh             # both catalogs/manifests + pyproject versions + package paths
+scripts/check-version-bump.py             # every plugin changed since origin/main has a higher version
 python3 -m unittest discover -s scripts/tests  # checker regressions
 ```
 
@@ -41,7 +44,7 @@ make check    # ruff + ruff format --check + ty + pytest — exactly what CI run
 make update   # uv lock --upgrade && uv sync
 ```
 
-CI discovers those projects automatically, runs `uv sync --locked --group dev` and then **`make check` itself** in each — so the local gate and CI are the same command and cannot drift. A project with `tests/` but no `Makefile` fails the build. Plugin-specific commands (running a server, a live smoke test) live in that plugin's `CLAUDE.md`.
+CI discovers those projects automatically, runs `uv sync --locked --group dev` and then **`make check` itself** in each — so the local gate and CI are the same command and cannot drift. A project with `tests/` but no `Makefile` fails the build. Two kinds of test skip on a developer's machine and must run in CI, where they fail if what they need is missing (`CI` is set): the ones that need a real Python 3.9, and those against the `pytest-httpchain` package (`HTTPCHAIN_TEST_PYTHON`, an interpreter that has it). A second job, `live-tunnel`, opens real VPN tunnels with both OpenVPN backends (`plugins/openvpn-on-demand/servers/openvpn/tests/test_live.py`). Plugin-specific commands (running a server, a live smoke test) live in that plugin's `CLAUDE.md`.
 
 ## Repo-wide conventions
 
