@@ -79,7 +79,7 @@ jobs:
       - name: Test the checkers, the portable recipes and the shared scripts
         run: |
           python3 -m unittest discover -s scripts/tests -v
-          HOST_PYTHON=python3.9 python3 -m unittest scripts/tests/test_find_settings.py
+          HOST_PYTHON=$(command -v python3.9) python3 -m unittest scripts/tests/test_find_settings.py
 
       # Runs each project's own `make check` — ruff, ruff format --check, ty, pytest — so the
       # local gate and CI are the same command by construction and cannot drift apart.
@@ -114,43 +114,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [openvpn2, openvpn3]
-    runs-on: ubuntu-latest
+        include:
+          - backend: openvpn2
+            os: ubuntu-24.04    # OpenVPN 2.6, the version this backend supports; 26.04 has 2.7
+            packages: openvpn
+          - backend: openvpn3
+            os: ubuntu-26.04    # the first runner with openvpn3; its OpenVPN 2 is only the server here
+            packages: openvpn openvpn3-client python3-dbus
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
-    env:
-      OPENVPN_OD_LIVE: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
 
-      - name: Connect with OpenVPN 2
-        if: matrix.backend == 'openvpn2'
-        working-directory: plugins/openvpn-on-demand/servers/openvpn
+      - name: Install ${{ matrix.backend }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends openvpn >/dev/null
+          sudo apt-get install -qq -y --no-install-recommends ${{ matrix.packages }} >/dev/null
+
+      - name: Connect, use the tunnel, disconnect
+        working-directory: plugins/openvpn-on-demand/servers/openvpn
+        env:
+          OPENVPN_OD_LIVE: ${{ matrix.backend }}
+        run: |
           uv sync --locked --group dev --quiet
           uv run --frozen pytest -q tests/test_live.py
 
-      # openvpn3 is packaged from Ubuntu 25.10 on, newer than the runner. Its services need a booted
-      # systemd (D-Bus, hostnamed), hence /sbin/init, and /dev/net/tun open to their account, as udev sets it.
-      - name: Connect with OpenVPN 3
-        if: matrix.backend == 'openvpn3'
-        run: |
-          set -euo pipefail
-          docker build --quiet --tag live - <<'EOF'
-          FROM ubuntu:26.04
-          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
-              ca-certificates dbus iproute2 openssl openvpn openvpn3-client python3 python3-dbus systemd-sysv util-linux
-          EOF
-          docker run --detach --name live --privileged --cgroupns private --tmpfs /run --tmpfs /run/lock \
-            --volume "$PWD:/repo:ro" --volume "$(command -v uv):/usr/local/bin/uv:ro" live /sbin/init
-          docker exec live timeout 60 bash -c 'until systemctl is-system-running 2>/dev/null | grep -E "running|degraded"; do sleep 1; done'
-          docker exec --env OPENVPN_OD_LIVE live bash -euc '
-            chmod 666 /dev/net/tun
-            cp -r /repo/plugins/openvpn-on-demand/servers/openvpn /root/server
-            cd /root/server
-            uv sync --locked --group dev --quiet
-            uv run --frozen pytest -q tests/test_live.py'
+      - name: Show what the VPN client logged
+        if: failure()
+        run: sudo journalctl --no-pager --output short-precise --since -10min | grep -iE 'openvpn|ovpn|tun[0-9]|netcfg' | tail -n 200
