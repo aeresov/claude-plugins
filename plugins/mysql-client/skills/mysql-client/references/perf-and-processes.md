@@ -75,7 +75,7 @@ ORDER BY count_fetch DESC;
 
 ### Lock waits
 
-Who is blocking whom, on MySQL 5.7+ and MariaDB 10.6+ (there also with `performance_schema` off):
+Who is blocking whom, on MySQL 5.7+:
 
 ```sql
 SELECT waiting_pid, LEFT(waiting_query, 120) AS waiting_query,
@@ -84,19 +84,23 @@ SELECT waiting_pid, LEFT(waiting_query, 120) AS waiting_query,
 FROM sys.innodb_lock_waits;
 ```
 
-`blocking_query` is `NULL` when the blocker is idle inside an open transaction, the usual case. Without access to `sys`, or before MariaDB 10.6, use what the view is built on:
+On every MariaDB, whether `performance_schema` is on or not, and on MySQL 5.7 without access to `sys`:
 
-- MySQL 8.0+: `performance_schema.data_lock_waits` and `performance_schema.data_locks` (all locks, not only the waits). MariaDB and 5.7 don't have them.
-- MySQL 5.7 and every MariaDB: `information_schema.INNODB_LOCK_WAITS`, which MySQL 8.0 removed together with `INNODB_LOCKS`:
-  ```sql
-  SELECT r.trx_mysql_thread_id AS waiting_pid, LEFT(r.trx_query, 120) AS waiting_query,
-         b.trx_mysql_thread_id AS blocking_pid, LEFT(b.trx_query, 120) AS blocking_query
-  FROM information_schema.INNODB_LOCK_WAITS w
-  JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id
-  JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id;
-  ```
+```sql
+SELECT r.trx_mysql_thread_id AS waiting_pid, LEFT(r.trx_query, 120) AS waiting_query,
+       b.trx_mysql_thread_id AS blocking_pid, LEFT(b.trx_query, 120) AS blocking_query
+FROM information_schema.INNODB_LOCK_WAITS w
+JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id
+JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id;
+```
 
-All of them need the `PROCESS` privilege.
+MariaDB 10.6+ has the `sys` view too, but from 11.4 `--safe-updates` refuses it, even with no lock on the server (`ERROR 1104`).
+
+MySQL 8.0 removed `INNODB_LOCK_WAITS`. Without access to `sys`, read `performance_schema.data_lock_waits` and `performance_schema.data_locks` there (all locks, not only the waits). MariaDB and 5.7 don't have these two.
+
+`blocking_query` is `NULL` when the blocker is idle inside an open transaction, the usual case.
+
+Privileges: `PROCESS` for the `information_schema` tables, `SELECT` for the `performance_schema` ones. The `sys` view needs access to `sys` and to what it is built on: from MySQL 8.0 that is both.
 
 ### Metadata locks (the `ALTER TABLE` blocker case)
 
@@ -140,13 +144,13 @@ WHERE t.thread_id IN (<thread_id_from_metadata_locks>);
 
 ## The `sys` schema (MySQL 5.7+, MariaDB 10.6+)
 
-Built on top of `performance_schema` with friendlier views. While `performance_schema` is off, as on a default MariaDB, the views that read it are empty too; `sys.innodb_lock_waits` and `sys.innodb_buffer_stats_by_table` still work there. Worth knowing:
+Built on top of `performance_schema` with friendlier views. While `performance_schema` is off, as on a default MariaDB, the views that read it are empty too; `sys.innodb_buffer_stats_by_table` still works there. Worth knowing:
 
 - `sys.statement_analysis` — same as the digest summary, pre-formatted for reading. Its latencies are text (`1.50 s`, `991.18 us`), so sorting on them gives the wrong order; sort on the raw twin, `sys.x$statement_analysis`. Every `sys` view with formatted times or sizes has an `x$` twin.
 - `sys.schema_table_statistics` — per-table read/write/lock stats.
 - `sys.schema_unused_indexes` — exactly what it sounds like (caveat: same sample-window warning).
 - `sys.innodb_buffer_stats_by_table` — what's hot in the buffer pool.
-- `sys.processlist` — `information_schema.processlist` with extra columns (latencies, current statement progress).
+- `sys.session` — the connections of `information_schema.processlist` with extra columns (latencies, current statement progress). On MySQL 5.7 `--safe-updates` refuses it (`ERROR 1104`), as it does `sys.processlist`, the same with background threads, on every MySQL.
 
 Example:
 

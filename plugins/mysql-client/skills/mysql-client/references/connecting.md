@@ -99,7 +99,7 @@ password="$pw"
 [mysql]
 init-command="SET SESSION TRANSACTION READ ONLY"
 EOF
-mysql --defaults-file="$secret" --safe-updates -e 'SELECT 1'
+MYSQL_TEST_LOGIN_FILE=/dev/null mysql --defaults-file="$secret" --safe-updates -e 'SELECT 1'
 rm -f "$secret"
 ```
 

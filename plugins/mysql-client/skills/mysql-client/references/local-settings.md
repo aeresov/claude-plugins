@@ -47,6 +47,8 @@ connection_cmd: cat ~/.config/mysql-client/shop-dev.url
 
 The URL can also stand in the settings file itself, as `connection_cmd: echo 'mysql://reader:pw@db.internal:3306/app'`. The assistant doesn't see it then: it asks the bundled `connection_cmd.py` for the command, and that one takes the URL out of the file only on its way into the converter. (Up to 0.7.0 the assistant read the line and typed it, so the password was in the transcript and, while the command ran, in the process list.) It takes an `echo` or `printf` of the whole URL, or the bare URL. With a password in the middle of a longer command the script stops, because it can neither show the command nor run it behind your back; use a file as above.
 
+The script recognises a password that is written into a URL, that a variable, `echo` or `printf` of the same command puts into one, or that is assigned to a name like `DB_PASSWORD`. One that a program gets in another way (`fetch-url s3cret`) looks like any other word, and the assistant sees it. So write no password into `connection_cmd`, and let the command fetch it. If the script stops at a command that has none, put the command into a script of your own and let `connection_cmd` run that.
+
 ### Vault — secret holds the URL
 
 ```yaml
@@ -130,7 +132,7 @@ It belongs in the `.gitignore` of the folder that holds the `.claude/` folder: t
 
 ## Security envelope
 
-- `connection_cmd`'s stdout — the URL, password and all — is piped straight into the converter and on into a mode-600 file at a unique path created by `mktemp`: `${XDG_RUNTIME_DIR:-$HOME/.cache}/mysql-client/client.XXXXXXXX.cnf`, in a directory only you can read. It **never enters the conversation transcript**. Nor does a URL written into the settings file: the assistant gets the command from `connection_cmd.py`, which leaves a password out, and doesn't open the file.
+- `connection_cmd`'s stdout — the URL, password and all — is piped straight into the converter and on into a mode-600 file at a unique path created by `mktemp`: `${XDG_RUNTIME_DIR:-$HOME/.cache}/mysql-client/client.XXXXXXXX.cnf`, in a directory only you can read. It **never enters the conversation transcript**. Nor does a URL written into the settings file: the assistant gets the command from `connection_cmd.py`, which leaves that out, and doesn't open the file. ([What it recognises](#a-url-you-have).)
 - MySQL's client reads `~/.mylogin.cnf` after the option file, so a login stored there without `--login-path` would win over the URL. Where that file exists, every call starts with `MYSQL_TEST_LOGIN_FILE=/dev/null`, which switches it off for that call.
 - The file is deleted at the end of every turn. An interrupted turn can leave it behind; remove only that retained path. Future turns create new unique files and do not overwrite or clean up the orphan.
 - `connection_cmd` runs in your shell with your env, in the settings file's project folder — write it as carefully as any other credential-handling shell.

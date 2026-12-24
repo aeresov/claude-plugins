@@ -45,6 +45,10 @@ def frontmatter(value):
         ('|\n  set -a; . ./.env\n\n  echo "$DB_URL"', 'set -a; . ./.env\n\necho "$DB_URL"'),
         ("|-\n    if x; then\n      y\n    fi", "if x; then\n  y\nfi"),
         (">-\n  aws secretsmanager\n  get-secret-value", "aws secretsmanager get-secret-value"),
+        (">-\n  aws x \\\n    --secret-id db \\\n    --output text\n  | cat", "aws x \\\n  --secret-id db \\\n  --output text\n| cat"),
+        (">\n  if x; then\n    . ./.env\n  fi;\n  y\n\n  z", "if x; then\n  . ./.env\nfi; y\nz"),
+        ("|2\n    x\n  y", "x\ny"),
+        ("make url\n\n  ENV=dev", "make url\nENV=dev"),
         ("aws secretsmanager\n  get-secret-value", "aws secretsmanager get-secret-value"),
         # The password comes from somewhere else, so there is nothing to hide.
         ('echo "mysql://app:$DB_PW@h/db"', 'echo "mysql://app:$DB_PW@h/db"'),
@@ -58,6 +62,39 @@ def frontmatter(value):
 )
 def test_a_command_is_printed_as_it_is(settings, value, command):
     assert run(settings(frontmatter(value))) == (0, command + "\n", "")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # URLs put together from a secret that is JSON, from .env, from the environment: a template has the password's place
+        r"""aws secretsmanager get-secret-value --secret-id rds | jq -r '"mysql://\(.username):\(.password|@uri)@\(.host):\(.port)/\(.dbname)"'""",
+        r"""vault kv get -format=json db | jq -r '.data | "mysql://" + .user + ":" + (.password|@uri) + "@" + .host + "/shop"'""",
+        r"sed -nE 's#^DB_PASSWORD=(.*)#mysql://app:\1@localhost:3306/shop#p' .env",
+        r"pass show db | sed 's#.*#mysql://app:&@h/db#'",
+        """python3 -c "import os; print(f'mysql://app:{os.environ[\\"PW\\"]}@h/db')" """.strip(),
+        """python3 -c 'import os; print("mysql://app:" + os.environ["PW"] + "@h/db")'""",
+        """ruby -e 'puts "mysql://app:#{ENV["PW"]}@h/db"'""",
+        """awk -F: '{print "mysql://"$1":"$2"@h/db"}' login""",
+        """sh -c 'echo "mysql://app:$PW@h/db"'""",
+        'echo "mysql://${DB_USER:-app}:$DB_PW@db/shop"',
+        'echo "mysql://app:${DB_PW//@/%40}@db/shop"',
+        'echo "mysql://app:${DB_PW:?set it}@db/shop"',
+        'echo "mysql://app:$(printf %s "$PW" | jq -sRr @uri)@db/shop"',
+        """printf 'mysql://%s:%s@%s/db' app "$PW" db.internal""",
+        'PW=$(pass show db); echo "mysql://app:$PW@h/db"',
+        # A host, a port and a file name are no password
+        "make url | sed 's#mysql://db:3306#mysql://app@localhost:3307#'",
+        "grep -oE 'mysql://[^:]+:[^@]+@[^ ]+' .env",
+        "echo mysql://localhost:3306/db | cat",
+        "curl -s https://vault.internal:8200/v1/db | jq -r .data.url",
+        "PASSWORD_STORE_DIR=/srv/pass pass show db/url",
+        "make mysql-url SHOW_PASSWORD=1",
+        "bw get password db-url",
+    ],
+)
+def test_a_command_without_a_password_is_not_refused(settings, command):
+    assert run(settings(frontmatter("|\n  " + command))) == (0, command + "\n", "")
 
 
 LITERALS = [
@@ -74,6 +111,17 @@ LITERALS = [
     (f"mysql://app:{SECRET}@h/db", f"mysql://app:{SECRET}@h/db"),  # no command at all, the likeliest slip
     (f'"mysql://app:{SECRET}@h/db"', f"mysql://app:{SECRET}@h/db"),
     (f"|\n  echo 'mysql://app:{SECRET}@h/db'", f"mysql://app:{SECRET}@h/db"),
+    (f"|\n  echo 'mysql://app:{SECRET}@h/db'  # dev", f"mysql://app:{SECRET}@h/db"),
+    (f"echo 'mysql://app:${SECRET}@h/db';", f"mysql://app:${SECRET}@h/db"),
+    (f'echo "mysql://app:{SECRET}\\$\\$\\\\x@h/db"', f"mysql://app:{SECRET}$$\\x@h/db"),
+    (f"echo -e 'mysql://app:{SECRET}@h/db'", f"mysql://app:{SECRET}@h/db"),
+    # A bare URL isn't shell: nothing in it means anything
+    (f"mysql://app:${SECRET}@h/db", f"mysql://app:${SECRET}@h/db"),
+    (f"mysql://app:{SECRET} two\\w'x@h/db?a=1&b=2", f"mysql://app:{SECRET} two\\w'x@h/db?a=1&b=2"),
+    (f"mysql://app@server:{SECRET}@h/db?a=1&b=2", f"mysql://app@server:{SECRET}@h/db?a=1&b=2"),
+    # The converter turns these down; it must not take the password to find that out
+    (f"mysql2://app:{SECRET}@h/db", f"mysql2://app:{SECRET}@h/db"),
+    (f"echo 'mysql+mysqldb://app:{SECRET}@h/db'", f"mysql+mysqldb://app:{SECRET}@h/db"),
 ]
 
 
@@ -105,6 +153,41 @@ def test_the_printed_command_feeds_the_converter_from_any_folder(settings, tmp_p
         f"FOO=1 echo mysql://app:{SECRET}@h/db",
         f"echo 'mysql://app:{SECRET}@h/db",
         f"|\n  . ./.env\n  echo 'mysql://app:{SECRET}@h/db'",
+        # a user with an @, a password that looks like a variable or has a space, another scheme
+        f"echo 'mysql://app@server:{SECRET}@h/db' | head -1",
+        f'echo "mysql://$(id -un):{SECRET}@h/db"',
+        f"cat ca.txt; echo 'mysql://app:${SECRET}@h/db'",
+        f"echo 'mysql://app:{SECRET} two@h/db' | cat",
+        f"echo mysql://app:{SECRET} two@h/db",
+        f"echo 'mysql2://app:{SECRET}@h/db' | sed s/mysql2/mysql/",
+        f"curl -s https://app:{SECRET}@vault.internal/db",
+        # the password beside the URL
+        f"PW='{SECRET}'; echo \"mysql://app:$PW@h/db\"",
+        f'|\n  export X={SECRET}\n  echo "mysql://app:${{X}}@h/db"',
+        f"PW={SECRET} make db-url",
+        f"make db-url DB_PASSWORD={SECRET}",
+        f"get-url --password={SECRET}",
+        f"printf 'mysql://%s:%s@%s/%s' app {SECRET} h db",
+        f"printf 'mysql://app:%s@h/db' '{SECRET}'",
+        f"echo \"mysql://app:$(printf %s '{SECRET}' | jq -sRr @uri)@h/db\"",
+        f'echo "mysql://app:$(jq -sRr @uri <<< {SECRET})@h/db"',
+        f'echo "mysql://app:`echo {SECRET}`@h/db"',
+        # inside something else
+        f"sh -c 'X={SECRET}; echo \"mysql://app:$X@h/db\"'",
+        f"sh -c \"echo mysql://app:'{SECRET}'@h/db\"",
+        f"""python3 -c 'print("mysql://app:{SECRET}@h/db")'""",
+        f"""python3 -c 'print("mysql://app:" + "{SECRET}" + "@h/db")'""",
+        f"sed 's#mysql://db:3306#mysql://app:{SECRET}@h#' url",
+        f"echo $(echo 'mysql://app:{SECRET}@h/db')",
+        f"|\n  cat <<EOF\n  mysql://app:{SECRET}@h/db\n  EOF",
+        f"|\n  make url  # was mysql://app:{SECRET}@h/db",
+        f"|\n  make url  # was echo 'mysql://app:$k {SECRET}@h/db'",
+        f"|\n  # don't use mysql://app:{SECRET}@h/db\n  make url",
+        # what the shell would turn into another URL than the one written there
+        f"echo -e 'mysql://app:{SECRET}\\x41@h/db'",
+        f"printf 'mysql://app:{SECRET}\\x41@h/db'",
+        f"echo $'mysql://app:{SECRET}\\x41@h/db'",
+        f"echo mysql://app:{SECRET}{{a,b}}@h/db",
     ],
 )
 def test_a_password_inside_a_longer_command_is_refused(settings, value):
@@ -113,7 +196,13 @@ def test_a_password_inside_a_longer_command_is_refused(settings, value):
     for args in ((path,), ("--url", path)):
         code, out, err = run(*args)
         assert (code, out) == (2, "") and SECRET not in err
-        assert ("holds a password" if args == (path,) else "no literal URL") in err
+        assert ("password" if args == (path,) else "no literal URL") in err
+
+
+def test_a_bare_url_with_a_command_in_it_is_refused(settings):
+    # Without an echo it is no command, and as a URL its password would be the text `$(pass show db)`.
+    code, out, err = run(settings(frontmatter("mysql://app:$(pass show db)@h/db")))
+    assert (code, out) == (2, "") and "echo" in err
 
 
 @pytest.mark.parametrize(

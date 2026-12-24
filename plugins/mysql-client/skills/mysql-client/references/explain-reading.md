@@ -4,18 +4,20 @@ Three forms exist; pick deliberately.
 
 | Form                          | Runs the query? | Output         | Use for                                              |
 |-------------------------------|-----------------|----------------|------------------------------------------------------|
-| `EXPLAIN <stmt>`              | No              | Tabular plan   | First-look. Cheap. Shows the *intended* plan.        |
+| `EXPLAIN FORMAT=TRADITIONAL <stmt>` | No        | Tabular plan   | First-look. Cheap. Shows the *intended* plan.        |
 | `EXPLAIN FORMAT=JSON <stmt>`  | No              | Structured JSON, includes cost estimate | Comparing two plan options; reading nested operations |
 | `EXPLAIN ANALYZE <stmt>`      | **Yes**         | Iterator tree with actual rows and time | When estimates and reality might differ; MySQL 8.0.18+ |
+
+**Name the format.** A plain `EXPLAIN` prints this table on MariaDB and up to MySQL 8.4, but an iterator tree on MySQL 9.7: one column, with other names than below. `FORMAT=TRADITIONAL` gives the table on all of them.
 
 **Lift the 1,000-row cap before you explain.** With `--safe-updates` the server plans a `SELECT` without its own `LIMIT` as if it said `LIMIT 1000`. It may then show `rows: 1000`, or a range scan where the application gets a full table scan. Unless the real query has a `LIMIT`, reset the cap first in the same invocation:
 
 ```sql
 SET SESSION sql_select_limit = DEFAULT;
-EXPLAIN SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY;
+EXPLAIN FORMAT=TRADITIONAL SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY;
 ```
 
-`EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them, which plain `EXPLAIN` never does.
+`EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them. It rarely stops an `EXPLAIN` without `ANALYZE`: only seen from MariaDB 11.4, for a view with a subquery in its `FROM`.
 
 **`EXPLAIN` of an `UPDATE`, `DELETE`, `INSERT` or `REPLACE`** fails with `ERROR 1792` in the read-only session the skill opens, although it would change nothing. Explain `SELECT *` with the same tables, `WHERE`, `ORDER BY` and `LIMIT` instead (for `INSERT ... SELECT`, its `SELECT`):
 
@@ -32,7 +34,7 @@ MariaDB equivalents: `ANALYZE SELECT <stmt>` (since 10.1) and `ANALYZE FORMAT=JS
 Format: `EXPLAIN` output is wide, so run it with `-E` (one column per line), as every example here. Not `\G`: [MySQL's client from 9.4 refuses it](output-formats.md#vertical-mode--e).
 
 ```bash
-mysql … -E -e "EXPLAIN SELECT u.email, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id
+mysql … -E -e "EXPLAIN FORMAT=TRADITIONAL SELECT u.email, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id
 WHERE u.created_at > '2026-01-01' GROUP BY u.email"
 ```
 
@@ -100,6 +102,8 @@ EXPLAIN FORMAT=JSON SELECT ...;
 
 Read it top-down; `query_block` → `nested_loop` → per-table sections.
 
+MySQL 9.7 prints another JSON by default, a tree of `inputs` with `operation` and `estimated_total_cost`. `SET SESSION explain_json_format_version = 1;` in the same invocation brings back the one described here (8.4 has the setting too, and starts with 1).
+
 ## `EXPLAIN ANALYZE`
 
 ```sql
@@ -144,7 +148,7 @@ Sometimes the user's app is running a query with `?` parameters and you can't re
 -- in the user's session, get connection id:
 SELECT CONNECTION_ID();
 -- in your session, while their query is running:
-EXPLAIN FOR CONNECTION <id>;
+EXPLAIN FOR CONNECTION <id>;     -- MySQL 9.7: EXPLAIN FORMAT=TRADITIONAL FOR CONNECTION <id>
 ```
 
 Read-only — `FOR CONNECTION` doesn't run anything; it inspects the plan currently in use by another session. Requires `PROCESS` privilege. MariaDB has it from 10.9; before that, `SHOW EXPLAIN FOR <id>`.

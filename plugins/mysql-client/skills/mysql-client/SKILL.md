@@ -61,7 +61,7 @@ Flow when the file is present:
    rm -f '<the literal cnf= path printed above>'
    ```
 
-If there is no `.claude/mysql-client.local.md`, either ask the user for a connection method (a login-path name, a `--defaults-file` path, or a full `mysql` command prefix — see [`references/connecting.md`](references/connecting.md)), or suggest `mysql-client-setup` to generate the settings file.
+If there is no `.claude/mysql-client.local.md`, either ask the user for a connection method (a login-path name, a `--defaults-file` path, or a full `mysql` command prefix — see [`references/connecting.md`](references/connecting.md)), or suggest `mysql-client-setup` to generate the settings file. A `--defaults-file` of the user's own needs the same `MYSQL_TEST_LOGIN_FILE=/dev/null` in front if `~/.mylogin.cnf` exists.
 
 ## Safety perimeter (non-negotiable)
 
