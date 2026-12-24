@@ -6,7 +6,7 @@ server in a network namespace of its own, so what gets through has been through 
 runs on fakes: only this notices that a new `mcp`, systemd or OpenVPN doesn't work with the plugin any more.
 
 Needs root or passwordless sudo, uv, openssl, iproute2 and OpenVPN 2 (as the server, for both backends), and for openvpn3
-its packages with a running system D-Bus. It uses 198.51.100.0/30 and 10.77.0.0/16, and leaves nothing behind.
+its packages with a running system D-Bus. It uses 198.51.100.0/29 and 10.77.0.0/16, and leaves nothing behind.
 """
 
 import asyncio
@@ -37,7 +37,7 @@ dev tun
 topology subnet
 server 10.77.0.0 255.255.255.0
 push "route 10.77.5.0 255.255.255.0"
-local 198.51.100.2
+local 198.51.100.6
 port 1194
 proto udp
 dh none
@@ -47,7 +47,7 @@ key server.key
 keepalive 2 10
 verb 3
 """
-CLIENT = "client\ndev tun\nproto udp\nremote 198.51.100.2 1194\nnobind\nremote-cert-tls server\n"
+CLIENT = "client\ndev tun\nproto udp\nremote 198.51.100.6 1194\nnobind\nremote-cert-tls server\n"
 # Says one word to whoever connects. It is random, so nothing but this server can have said it.
 SERVICE = "import socket, sys\ns = socket.create_server((sys.argv[1], int(sys.argv[2])))\nwhile True:\n    c, _ = s.accept(); c.sendall(sys.argv[3].encode()); c.close()\n"
 
@@ -119,8 +119,12 @@ def vpn(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Vpn]:
         sudo("ip", "link", "add", "od-live0", "type", "veth", "peer", "name", "eth0", "netns", NAMESPACE)
         sudo("ip", "addr", "add", "198.51.100.1/30", "dev", "od-live0")
         sudo("ip", "link", "set", "od-live0", "up")
-        for command in ("addr add 198.51.100.2/30 dev eth0", "link set eth0 up", "link set lo up", f"addr add {BEHIND_THE_VPN[0]}/32 dev lo"):
+        addresses = ("addr add 198.51.100.6/32 dev lo", f"addr add {BEHIND_THE_VPN[0]}/32 dev lo")
+        for command in ("addr add 198.51.100.2/30 dev eth0", "link set eth0 up", "link set lo up", *addresses):
             sudo("ip", "-n", NAMESPACE, *command.split())
+        # Behind a gateway, like a real server: openvpn3 pins the way to its server to the best gateway it finds, and for
+        # one on a network this machine is part of that is the default gateway, where the server isn't.
+        sudo("ip", "route", "add", "198.51.100.4/30", "via", "198.51.100.2")
         sudo(*inside, "openvpn", "--cd", str(folder), "--config", "server.conf", "--daemon", "--log", str(vpn.log))
         command = [*inside, "/usr/bin/python3", "-I", "-c", SERVICE, BEHIND_THE_VPN[0], str(BEHIND_THE_VPN[1]), vpn.word]
         service = subprocess.Popen([*([] if os.geteuid() == 0 else ["sudo", "-n"]), *command])

@@ -42,8 +42,8 @@ class VersionBump(unittest.TestCase):
         self.git("commit", "-q", "-m", "x")
         return self.git("rev-parse", "HEAD")
 
-    def check(self, *args):
-        done = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True)
+    def check(self, *args, cwd="."):
+        done = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo / cwd, capture_output=True, text=True)
         return done.returncode, done.stdout + done.stderr
 
     def assertFails(self, *plugins, base="main"):
@@ -88,11 +88,22 @@ class VersionBump(unittest.TestCase):
 
     def test_a_servers_project_file_is_shipped(self):
         # openvpn-on-demand installs its server from these on the user's machine.
-        for name in ("pyproject.toml", "uv.lock"):
+        for name in ("pyproject.toml", "uv.lock", ".python-version"):
             with self.subTest(name):
                 self.write(f"plugins/beta/servers/vpn/{name}", "two")
                 self.assertFails("beta")
                 (self.repo / f"plugins/beta/servers/vpn/{name}").unlink()
+
+    def test_the_claude_manifest_is_shipped_too(self):
+        manifest = "plugins/alpha/.claude-plugin/plugin.json"
+        self.write(manifest, json.dumps({"version": "0.9.0", "name": "alpha"}, indent=4))  # the same, written differently
+        self.assertPasses()
+        self.write(manifest, json.dumps({"name": "alpha", "version": "0.9.0", "hooks": {}}))
+        self.assertIn("plugin.json", self.assertFails("alpha"))
+
+    def test_from_any_folder_of_the_repository(self):
+        self.write("plugins/alpha/skills/alpha/SKILL.md", "two")
+        self.assertEqual(self.check("main", cwd="plugins/alpha/skills")[0], 1)
 
     def test_new_and_removed_plugins(self):
         self.release("gamma", "0.1.0")

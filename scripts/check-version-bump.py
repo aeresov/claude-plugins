@@ -5,16 +5,17 @@
     scripts/check-version-bump.py [base]    compare the working tree with `base`, default origin/main
 
 Files that don't reach users are left out: tests, maintainer notes, and the development setup of the script projects.
-A server's pyproject.toml and uv.lock do reach them, since the server is installed from these on their machine.
+A server's do reach them, since it is installed from these on their machine.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-NOT_SHIPPED = re.compile(r"(^|/)tests/|(^|/)(CLAUDE\.md|Makefile|\.python-version)$|^scripts/.*/(pyproject\.toml|uv\.lock)$")
+NOT_SHIPPED = re.compile(r"(^|/)tests/|(^|/)(CLAUDE\.md|Makefile)$|^scripts/.*/(pyproject\.toml|uv\.lock|\.python-version)$")
 MANIFEST = ".claude-plugin/plugin.json"
 
 
@@ -26,13 +27,22 @@ def version(manifest: str) -> tuple[int, ...]:
     return tuple(int(part) for part in json.loads(manifest)["version"].split("."))
 
 
+def only_the_version_differs(start: str, path: str) -> bool:
+    try:
+        before, now = json.loads(git("show", f"{start}:{path}")), json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, subprocess.CalledProcessError):  # it is new, or gone
+        return False
+    return {**before, "version": ""} == {**now, "version": ""}
+
+
 def main(base: str) -> int:
+    os.chdir(git("rev-parse", "--show-toplevel").rstrip("\n"))
     start = git("merge-base", base, "HEAD").strip()
     changed = git("diff", "--name-only", "--no-renames", "-z", start, "--", "plugins") + git("ls-files", "--others", "--exclude-standard", "-z", "--", "plugins")
     plugins: dict[str, list[str]] = {}
     for path in sorted(filter(None, changed.split("\0"))):
         name, _, inside = path.removeprefix("plugins/").partition("/")
-        if inside and inside != MANIFEST and not NOT_SHIPPED.search(inside):
+        if inside and not NOT_SHIPPED.search(inside) and not (inside == MANIFEST and only_the_version_differs(start, path)):
             plugins.setdefault(name, []).append(inside)
     released = git("ls-tree", "-r", "--name-only", "-z", base, "--", "plugins").split("\0")
     missing = 0

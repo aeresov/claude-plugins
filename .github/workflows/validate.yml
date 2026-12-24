@@ -4,9 +4,10 @@ on:
   push:            # every branch, so work in progress is verified before it reaches a PR or main
   pull_request:
 
-# One run per ref: a rapid follow-up push supersedes the run still going.
+# One run per ref: a rapid follow-up push supersedes the run still going. Not on main, where each push
+# is checked for new versions against the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -49,17 +50,6 @@ jobs:
 
       - name: Check shared Claude and Codex package metadata
         run: ./scripts/check-version-sync.sh
-
-      - name: Check that every changed plugin has a new version
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          base=origin/main
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
-            # main before this push; a force-push can have left that commit out of the clone.
-            git cat-file -e "$BEFORE^{commit}" 2>/dev/null && base=$BEFORE || base=HEAD^
-          fi
-          scripts/check-version-bump.py "$base"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -109,6 +99,20 @@ jobs:
             echo "No in-tree Python projects found."
           fi
 
+      # Last, and also after a failure: work that has no new version yet still gets all the results above.
+      - name: Check that every changed plugin has a new version
+        if: ${{ !cancelled() }}
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=origin/main
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            # main before this push. After a force-push the clone doesn't have that commit.
+            git cat-file -e "$BEFORE^{commit}" || git fetch --quiet origin "$BEFORE" || BEFORE=HEAD^
+            base=$BEFORE
+          fi
+          scripts/check-version-bump.py "$base"
+
   # The rest of the openvpn-on-demand suite runs on fakes. This opens real tunnels to a local server.
   live-tunnel:
     strategy:
@@ -121,6 +125,7 @@ jobs:
           - backend: openvpn3
             os: ubuntu-26.04    # the first runner with openvpn3; its OpenVPN 2 is only the server here
             packages: openvpn openvpn3-client python3-dbus
+    name: live-tunnel (${{ matrix.backend }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -145,30 +150,3 @@ jobs:
       - name: Show what the VPN client logged
         if: failure()
         run: sudo journalctl --no-pager --output short-precise --since -10min | grep -iE 'openvpn|ovpn|tun[0-9]|netcfg' | tail -n 200
-
-      - name: Trace the failing connection (temporary)
-        if: failure() && matrix.backend == 'openvpn3'
-        timeout-minutes: 3
-        working-directory: plugins/openvpn-on-demand/servers/openvpn
-        env:
-          OPENVPN_OD_LIVE: openvpn3
-        run: |
-          set +e
-          sudo apt-get install -qq -y tcpdump strace >/dev/null 2>&1; uname -r
-          sed -i 's/^verb 3/verb 7/' tests/test_live.py
-          NS="sudo ip netns exec openvpn-od-live"
-          (timeout 70 uv run --frozen pytest -x -q tests/test_live.py -k stored > /tmp/test.txt 2>&1) &
-          for i in $(seq 100); do $NS ip link show eth0 2>/dev/null | grep -q LOWER_UP && break; sleep 0.1; done
-          (sudo timeout 28 tcpdump -ni od-live0 -vv -c 24 > /tmp/host.txt 2>&1) &
-          ($NS timeout 28 tcpdump -ni eth0 -vv -c 24 > /tmp/server.txt 2>&1) &
-          for i in $(seq 150); do pid=$(pgrep -f openvpn3-service-client | tail -1); [ -n "$pid" ] && break; sleep 0.1; done
-          (sudo timeout 24 strace -f -tt -s 40 -e trace=network,ioctl -p "$pid" > /tmp/client.txt 2>&1) &
-          (sudo timeout 24 strace -f -tt -s 40 -e trace=network -p "$(pgrep -f 'openvpn --cd' | tail -1)" > /tmp/daemon.txt 2>&1) &
-          sleep 14
-          echo "--- sockets"; sudo ss -unap | grep -vi systemd; $NS ss -unap; ip route get 198.51.100.2; ip -br addr
-          echo "--- control: OpenVPN 2 as the client"
-          sudo timeout 6 openvpn --config "$(ls -d /tmp/pytest-of-runner/pytest-*/live0 | sort -V | tail -1)/client.ovpn" --verb 4 --route-noexec 2>&1 | grep -vE "^ *$|= " | tail -n 30
-          echo "--- counters"; $NS nstat -az | grep -iE "^Udp|IpInDiscards|IpExtInNoRoutes|InCsum"; nstat -az | grep -iE "^Udp|InCsum"
-          sleep 12
-          for f in host server client daemon; do echo "--- $f"; cut -c1-260 /tmp/$f.txt | head -n 90; done
-          echo "--- test"; grep -vE "MULTI: |^E *$" /tmp/test.txt | cut -c1-220 | head -n 150
