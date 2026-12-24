@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from mysql_url_to_cnf import connection_cmd
+
 SOURCE = Path(__file__).resolve().parent.parent / "src" / "mysql_url_to_cnf"
 SCRIPT = SOURCE / "connection_cmd.py"
 SECRET = "s3cr3t"
@@ -233,3 +235,186 @@ def test_what_it_cannot_read_it_does_not_quote(settings, tmp_path):
     code, out, err = run(tmp_path / "gone.md")
     assert (code, out) == (2, "") and "gone.md" in err and "Traceback" not in err
     assert run()[0] == run("--url")[0] == run("a", "b")[0] == 2
+
+
+def test_a_setting_that_is_there_twice_is_refused(settings):
+    # YAML takes the last one. Going by the other one without a word would query another database.
+    code, out, err = run(settings("---\nconnection_cmd: make dev\nconnection_cmd: make prod\n---\n"))
+    assert (code, out) == (2, "") and "more than once" in err
+
+
+def output(settings, command):
+    """The same as `run`, without a new process for each of many commands. None: refused."""
+    block = "".join(f"  {line}\n" if line else "\n" for line in command.split("\n"))
+    path = settings(f"---\nconnection_cmd: |\n{block}---\n")
+    try:
+        return connection_cmd.main([str(path)])
+    except connection_cmd.Refused as exc:
+        assert SECRET not in str(exc)
+        return None
+
+
+WITHOUT_A_PASSWORD = r"""
+kubectl -n shop get secret db -o jsonpath='mysql://{.data.username}:{.data.password}@db/shop'
+kubectl get secret db -o go-template='mysql://{{.data.username|base64decode}}:{{.data.password|base64decode}}@127.0.0.1:3307/shop{{"\n"}}'
+kubectl get secret db --template='mysql://app:{{ index .data "db-password" | base64decode }}@db/shop'
+gomplate -i 'mysql://app:{{ (ds "vault" "secret/db").password }}@db/shop'
+consul-template -once -dry -template <(echo 'mysql://app:{{with secret "secret/db"}}{{.Data.password}}{{end}}@db/shop')
+echo 'mysql://{{ op://Eng/db/username }}:{{ op://Eng/db/password }}@db.internal/shop' | op inject
+echo "mysql://reader:op://Eng/db/password@db.internal/shop" | op inject
+DB_PASSWORD="op://Eng/db/password" op run --no-masking -- sh -c 'echo "mysql://app:$DB_PASSWORD@h/db"'
+envsubst <<< 'mysql://$DB_USER:$DB_PASSWORD@db/shop'
+echo 'mysql://${DB_USER}:${DB_PASSWORD}@db/shop' | envsubst
+grep ^DB_PASSWORD .env | cut -d= -f2 | xargs printf 'mysql://app:%s@127.0.0.1:3307/shop\n'
+pass show shop/db | head -1 | xargs -I{} echo 'mysql://reader:{}@db.internal/shop'
+security find-generic-password -s shop-db -w | xargs -I % echo mysql://reader:%@db.internal/shop
+printf -v url 'mysql://app:%s@h/db' "$DB_PASSWORD"; echo "$url"
+printf -- 'mysql://app:%s@h/db' "$DB_PASSWORD"
+echo '{"pw":"'"$PW"'"}' | jq -r '"mysql://app:\(.pw|@uri)@h/db"'
+HOST=127.0.0.1; PORT=3307; jq -r "\"mysql://app:\(.password)@$HOST:$PORT/shop\"" db.json
+HOST=127.0.0.1; python3 -c "import json; c=json.load(open('db.json')); print(f\"mysql://app:{c['password']}@$HOST/shop\")"
+HOST=localhost; PORT=3307; echo "mysql://$HOST:$PORT/shop"
+echo "mysql://[::1]:3306/shop" | cat
+curl -s "http://localhost:${CONFIG_PORT:-8080}/db-url"
+PORT=8200; curl -s "https://vault.internal:$PORT/v1/db" | jq -r .url
+sed 's|^|mysql://app:|; s|$|@db/shop|' ~/.pw
+pass show db | sed 's|^|mysql://app:|;s|$|@db/shop|'
+pass show db | sed -e 's/%/%25/g' -e 's/@/%40/g' -e 's#^#mysql://reader:#' -e 's#$#@db.internal/shop#'
+sed -nE 's|^DATABASE_URL=(mysql://[^:]+:[^@]+)@db(:[0-9]+)?/(.*)$|\1@127.0.0.1:3307/\3|p' .env
+sed -E 's#^(mysql://[^:]+:.+)@db:3306/#\1@localhost:3307/#' ~/.db.url
+sed 's/^/mysql:\/\/app:/; s/$/@db\/shop/' ~/.pw
+sed "s|__PASSWORD__|$(cat ~/.pw)|" <<< 'mysql://app:__PASSWORD__@db/shop'
+grep ^DB_PASSWORD= .env | sed 's/^DB_PASSWORD=//'
+perl -pe 's#(mysql://\w+:[^@]+)@db#$1\@localhost#' ~/.db.url
+perl -lne 'print "mysql://app:$1\@127.0.0.1/shop" if /^DB_PASSWORD=(.+)$/' .env
+perl -e 'print "mysql://app:".$ENV{DB_PASSWORD}."\@db/shop"'
+perl -MJSON::PP -0777 -ne '$c=decode_json($_); print "mysql://$c->{user}:$c->{password}\@$c->{host}/shop\n"' db.json
+php -r '$e=parse_ini_file(".env"); echo "mysql://app:".rawurlencode($e["DB_PASSWORD"])."@db/shop";'
+php -r 'require "wp-config.php"; echo "mysql://".DB_USER.":".rawurlencode(DB_PASSWORD)."@".DB_HOST."/".DB_NAME;'
+python3 -c 'import os; password=os.environ["PW"]; print(f"mysql://app:{password}@h/db")'
+python3 -c 'password=open("/run/pw").read(); print(f"mysql://app:{password}@h/db")'
+ssh bastion 'grep ^DB_PASSWORD= /srv/.env | cut -d= -f2-'
+awk -F= '/USER/{u=$2}/PASS/{p=$2}END{print "mysql://"u":"p"@127.0.0.1/shop"}' .env
+PW=$(case $ENV in dev) pass show dev;; *) pass show db;; esac); echo "mysql://app:$PW@h/db"
+cd "$PWD/infra" && make url PWD=/srv
+ssh bastion 'PW=$(cat /srv/pw); echo "mysql://app:$PW@h/db"'
+ssh bastion "echo \"mysql://app:\$(cat /srv/pw)@h/db\""
+aws secretsmanager get-secret-value --secret-id db --query '{password: password}'
+docker run --rm --env=DB_PASSWORD shop print-url
+docker run --rm mysql:8@sha256:0a1b2c print-url
+get-url --password-file=/run/secrets/db
+get-url --password="$(cat /run/secrets/db)"
+""".strip().split("\n") + [
+    "python3 - <<'EOF'\nimport json\nc = json.load(open(\"db.json\"))\nprint(f\"mysql://{c['user']}:{c['password']}@{c['host']}/shop\")\nEOF",
+    "python3 - <<'EOF'\nimport json\nc = json.load(open(\"db.json\"))\nprint(\"mysql://%s:%s@%s/shop\" % (c[\"user\"], c[\"password\"], c[\"host\"]))\nEOF",
+    'ruby - <<\'EOF\'\nc = YAML.load_file("database.yml")["dev"]\nputs "mysql://#{c["username"]}:#{c["password"]}@#{c["host"]}/shop"\nEOF',
+    'cat <<EOF\nmysql://app:$(pass show db)@h/db?program_name=bob\'s\nEOF',
+    "bash <<'EOF'\n. ./.env\necho \"mysql://app:$PW@h/db\"\nEOF",
+    "# prints mysql://user:password@host/db\nmake db-url",
+    "cat ~/.db.url  # mysql://app:***@db:3306/shop",
+    "# don't change: DB_PASSWORD comes from the vault\nmake db-url",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("command", WITHOUT_A_PASSWORD)
+def test_the_usual_ways_to_fetch_a_password_are_not_taken_for_one(settings, command):
+    assert output(settings, command) == command
+
+
+WITH_A_PASSWORD = r"""
+awk -F= '/^DB_HOST=/{print "mysql://app:s3cr3t@" $2 "/shop"}' .env
+docker compose port db 3306 | awk -F: '{print "mysql://root:s3cr3t@127.0.0.1:" $2 "/shop"}'
+awk '{print "mysql://"$1":s3cr3t@h/db"}' users
+node -p '`mysql://app:s3cr3t@${require("./config").host}/shop`'
+node -e 'if (process.env.CI) { console.log("mysql://app:s3cr3t@h/db") }'
+python3 -c 'print(["mysql://app:s3cr3t@h/db"][0])'
+python3 -c 'print({"dev": "mysql://app:s3cr3t@h/db"}["dev"])'
+python3 -c 'print("mysql://app:" + '"'s3cr3t'"' + "@h/db")'
+python3 -c 'pw="s3cr3t"; print(f"mysql://app:{pw}@h/db")'
+php -r '$c=["url"=>"mysql://app:s3cr3t@h/db"]; echo $c["url"];'
+php -r 'echo "mysql://app:"."s3cr3t"."@h/db";'
+perl -ne 'if (/^HOST=(.*)/) { print "mysql://app:s3cr3t\@$1/db" }' .env
+jq -r '.host | "mysql://app:s3cr3t@\(.)/db"' x.json
+sed 's/^/mysql:\/\/app:s3cr3t@/' hosts
+docker inspect -f '{{range .NetworkSettings.Networks}}mysql://root:s3cr3t@{{.IPAddress}}/shop{{end}}' db
+docker inspect -f '{{.NetworkSettings.IPAddress}}' db | xargs -I{} echo 'mysql://root:s3cr3t@{}/shop'
+ssh bastion 'f() { echo "mysql://app:s3cr3t@h/db"; }; f'
+ssh bastion 'PW=s3cr3t; echo "mysql://app:$PW@h/db"'
+ssh bastion "cd /srv/shop && DB_PASSWORD=s3cr3t ./print-url"
+CREDS=app:s3cr3t; echo "mysql://$CREDS@h/db"
+DB_PASSWORD=${DB_PASSWORD:-s3cr3t}; echo "mysql://app:$DB_PASSWORD@h/db"
+PW=$(case $ENV in dev) echo s3cr3t;; *) pass show db;; esac); echo "mysql://app:$PW@h/db"
+PW='a s3cr3t' make url
+printf '%s' 'mysql://app:' s3cr3t '@h/db'
+echo '{"p":"s3cr3t"}' | jq -r '"mysql://app:\(.p)@h/db"'
+awk '{print "mysql://" $1 ":" "s3cr3t" "@h/db"}' users
+./conn2url "Server=h;Uid=app;Pwd=s3cr3t;"
+BASE=mysql://app:s3cr3t; echo "$BASE@h/db"
+REST=s3cr3t@h/db; echo "mysql://app:$REST"
+PW=s3; PW+=s3cr3t; echo "mysql://app:$PW@h/db"
+echo "mysql://root:${MYSQL_ROOT_PASSWORD:-${DB_PASSWORD:-s3cr3t}}@127.0.0.1:3306/shop"
+. ./.env; : "${PW:=s3cr3t}"; echo "mysql://app:$PW@h/db"
+: ${DB_PASSWORD:=s3cr3t}; ./print-url
+echo "mysql://app:$(if [ "$ENV" = dev ]; then echo s3cr3t; else pass show db; fi)@h/db"
+echo "mysql://app:$(case $ENV in dev) echo s3cr3t;; esac)@h/db"
+echo "mysql://app:$(pass show db || echo s3cr3t)@h/db"
+printf %s 's3cr3t' | jq -sRr '"mysql://app:\(@uri)@h/db"'
+echo '{"password":"s3cr3t"}' | jq -r '"mysql://app:\(.password)@h/db"'
+echo s3cr3t | sed 's#.*#mysql://app:&@h/db#'
+xargs -I{} echo 'mysql://app:{}@h/db' <<< s3cr3t
+echo app:s3cr3t@h/db | sed 's#^#mysql://#'
+printf -v url 'mysql://app:%s@h/db' s3cr3t; echo "$url"
+printf '%s%s%s' 'mysql://app:' s3cr3t '@h/db'
+P=s3cr3t; jq -r "\"mysql://\(.user):$P@\(.host)/db\"" db.json
+P=s3cr3t; python3 -c "import os; print(f'mysql://{os.environ[\"USER\"]}:$P@h/db')"
+DB_PASSWORD='9;s3cr3t' make url
+DB_PASSWORD='=,s3cr3t' make url
+DB_PASSWORD='$s3cr3t,' make url
+DB_PASSWORD='a;s3cr3t' python3 print_url.py
+DB_PASSWORD=s3cr3t sed s/a/b/ url
+get-url --db-password='* s3cr3t'
+get-url --url='mysql://app:$s3cr3t@h/db' | cat
+docker run --rm --env=DB_PASSWORD=s3cr3t shop print-url
+mvn -q exec:java -Dspring.datasource.password=s3cr3t
+helm template shop --set mysql.auth.password=s3cr3t | yq -r .url
+terraform console -var=db_password=s3cr3t <<< local.url
+DBPASS=s3cr3t make db-url
+make db-url DB_PASSWORD_DEV=s3cr3t
+make db-url DB_OPTS="user=app password=s3cr3t host=h"
+curl -s 'https://config.internal/db?password=s3cr3t'
+curl -s -d '{"password": "s3cr3t"}' https://config.internal/db
+DB_PASSWORD='s3cr3t make db-url
+DB_PASSWORD=it's3cr3t make db-url
+DB_PASSWORD=s3cr3t make db-url \
+make url  # don't use DB_PASSWORD=s3cr3t
+""".strip().split("\n") + [
+    "DB_PASSWORD=s3cr3t ./print-url <<EOF\nthe reader's URL\nEOF",
+    "PW=s3cr3t\ncat <<EOF\nmysql://app:$PW@h/db?program_name=bob's\nEOF",
+    *(f"cat <<'EOF'\nmysql://app:{password}@h/db\nEOF" for password in ("&s3cr3t", "(s3cr3t", "9&s3cr3t", "$s3cr3t", "<s3cr3t>", "`s3cr3t", '"s3cr3t"')),
+    "cat <<-'EOF' | sed s/db/app/\n\tmysql://app:$s3cr3t@h/db\n\tEOF",
+    "bash <<'EOF'\nPW=s3cr3t\necho \"mysql://app:$PW@h/db\"\nEOF",
+    'echo "mysql://app:s3cr3t$[1]@h/db"',
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("command", WITH_A_PASSWORD)
+def test_a_password_is_found_wherever_the_command_reveals_it(settings, command):
+    assert SECRET in command and output(settings, command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo " + "x" * 100_000 + " | base64 -d",
+        'echo "mysql://app:' + '$(echo "' * 25 + "$X" + '")' * 25 + '@h/db"',
+        "; ".join(f'A{i}="$A{i + 1}$A{i + 1}"' for i in range(40)) + '; A40=x; echo "$A0"',
+        'A=$B; B=$A; echo "mysql://app:$A@h/db"',
+        "awk '" + "{[`(" * 3000 + "'",
+        "python3 -c 'print(" + "\"a\" + b + " * 1500 + ")'",
+        "echo " + "mysql://h/db " * 400 + "| cat",
+    ],
+    ids=["one long word", "nested", "doubling", "in a circle", "unclosed", "sums", "many URLs"],
+)  # fmt: skip
+def test_no_command_takes_long(settings, command):
+    done = subprocess.run([sys.executable, str(SCRIPT), str(settings(frontmatter("|\n  " + command)))], capture_output=True, text=True, timeout=5)
+    assert done.returncode in (0, 2) and "Traceback" not in done.stderr

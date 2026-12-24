@@ -15,7 +15,11 @@ prompt. Runs under the host's `python3`: stdlib only, nothing newer than 3.9.
 
 What counts as a password: literal text in a URL's password part, also where a variable, printf or echo of the same
 command puts it there, and what is assigned to a name like DB_PASSWORD. A password that a program gets in some other way
-(`fetch-url s3cret`) looks like any other word, so the docs ask for commands without one.
+(`fetch-url s3cret`, `quote("s3cret")`) looks like any other word, so the docs ask for commands without one; and one that
+looks like a placeholder, `{s3cret}` or `%s`, is taken for that. A command that can't be read here isn't shown either.
+
+How it looks: the shell's words are read, everything the command itself tells is put into them (`Search.filled`), and
+what only shows when it runs becomes a placeholder. A password is whatever is left in a password's place then.
 """
 
 from __future__ import annotations
@@ -26,22 +30,42 @@ import shlex
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/", " ": " "}
-SCHEME = re.compile(r"[a-z\0][\w+.\0-]*://", re.IGNORECASE)
+# Placeholders: \0 stands for what only the shell knows, \1 for what only the program that gets the word knows.
+SCHEME = re.compile(r"(?<![\w+.\0-])[\w+.\0-]+://")
 VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\d|[@*#?$!-])")
-ASSIGNMENT = re.compile(r"-*([A-Za-z_][\w-]*)=(.*)", re.DOTALL)
-SECRET_NAME = re.compile(r"(.*[_-])?(pw|pass|token|(access|api)[_-]key)|.+[_-]pwd|.*(password|passwd)", re.IGNORECASE)
-SWITCH = re.compile(r"\d?|true|false|yes|no|on|off", re.IGNORECASE)  # SHOW_PASSWORD=1
-SHELLS = ("sh", "bash", "dash", "zsh")
-PATTERN_TOOLS = ("grep", "egrep", "rg", "sed")  # their arguments are programs even if a URL is all there is in one
-# In a program for jq, sed, awk, python and so on, what stands for a value: \(.password), {pw} and #{pw}, $2, `pw`, \1,
-# %s, " + pw + ", and in a regular expression [^@]+ and .*
-TEMPLATE = re.compile(
-    r"""\\\((?:[^()]|\([^()]*\))*\)|[$\#]?\{\{?[^{}]*\}?\}|\$\((?:[^()]|\([^()]*\))*\)|\$\w+|`[^`]*`|\\\w|%(?:\(\w+\))?s"""
-    r"""|(['"])\s*\+.*?\+\s*\1|\[\^?[^]]*\][+*]?|\.[+*]""",
+ASSIGNMENT = re.compile(r"-*([A-Za-z_][\w-]*)\+?=(.*)", re.DOTALL)
+SECRET = r"password|passwd|pass|pwd|pw"
+SECRET_NAME = re.compile(
+    rf"(?!(?-i:(?:OLD)?PWD)$)(?:.*(?:{SECRET})(?:[_-]?(?:dev|test|qa|stag\w*|prod\w*|local|r[ow]|\d+))?|(?:.*[_.-])?(?:token|(?:access|api)[_-]?key))",
+    re.IGNORECASE,
 )
+SWITCH = re.compile(r"\d?|true|false|yes|no|on|off", re.IGNORECASE)  # SHOW_PASSWORD=1
+STAND_IN = re.compile(rf"\*{{3,}}|\.{{3,}}|[xX]{{3,}}|[A-Z_]*(?:{SECRET.upper()})[A-Z_]*|<[\w -]*(?i:{SECRET})[\w -]*>")  # user:PASSWORD@host
+OP_REFERENCE = r"op://[^@\s\"']+"  # 1Password puts the password there
+# What another program fills in, anywhere: {{ .pw }}, {.data.pw}, {pw}, #{pw}, {}, %s
+FIELD = r"[$\#]?\{\{[^{}]*\}\}|[$\#]?\{[^{}@]*\}|%(?:\(\w+\))?[-.\d]*s|" + OP_REFERENCE
+# In a program for jq, sed, awk, python and so on also \(.password), $(get), `pw`, \1, " + pw + ", and [^@]+ and .*
+TEMPLATE = re.compile(
+    FIELD + r"""|\\\((?:[^()]|\([^()]*\))*\)|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\\\w"""
+    r"""|(['"])\s*[+.](?:(?!\1\s*[+.]).)*?[+.]\s*\1|(?:\[\^[^]]*\][+*]?|\[[^]]*\][+*]|\.[+*])\??""",
+    re.DOTALL,
+)
+PROGRAM_VARIABLE = re.compile(r"\$(\w+)(?:(?:->)?(?:\{[^{}]*\}|\[[^][]*\]))*")
+PRINTING = re.compile(r"echo|printf|cat|tee")  # what they get is text, neither a program nor a script
+PATTERN, AWK = r"[ef]?grep|rg|g?sed", r"[gmn]?awk"
+KINDS = {  # programs whose arguments can be programs themselves
+    "pattern": re.compile(PATTERN),
+    "awk": re.compile(AWK),
+    "perl": re.compile("perl"),
+    "xargs": re.compile("xargs"),
+    "program": re.compile(rf"{PATTERN}|{AWK}|[a-z]*jq|yq|python[\d.]*|node|bun|deno|ruby|perl|php"),
+}
+SHELL = re.compile(r"(?:ba|da|k|z)?sh")
+KEYWORDS = ("if", "then", "elif", "else", "while", "until", "do", "!", "{", "time")
 
 
 class Refused(Exception):
@@ -56,20 +80,16 @@ class Word:
     parts: list[str | Word] = field(default_factory=list)  # what the \0 stand for
     exact: bool = True  # False: the shell makes something else of it, in a way not worked out here
 
-    def cut(self, start: int, end: int) -> Word:
-        before = self.text.count("\0", 0, start)
-        text = self.text[start:end]
-        return Word(text, self.parts[before : before + text.count("\0")])
-
 
 class Sign(str):
-    """What stands between words: | && ; ( > and the like, and the end of a line."""
+    """What stands between words: | && ; ( > and the like, and the end of a line. A heredoc is read as a `<<<`."""
 
 
 def closing(text: str, i: int, end: str) -> int:
     """Where the first `end` from `i` on is that isn't quoted or part of something inside."""
-    while text[i] != end:  # an IndexError means that it is missing
-        if text[i] == "\\":
+    start = i
+    while text[i] != end or (end == ")" and len(re.findall(r"\bcase\s\S+\sin\s", text[start:i])) > len(re.findall(r"\sesac\b", text[start:i]))):
+        if text[i] == "\\":  # an IndexError here means that the end is missing
             i += 2
         elif text[i] == "'" and end != '"':
             i = text.index("'", i + 1) + 1
@@ -92,26 +112,64 @@ def read_part(text: str, i: int, word: Word) -> int:
         end = found.end() - 1
     else:
         word.text += "$"
+        word.exact = word.exact and text[i + 1 : i + 2] != "["  # an old way to write $((...))
         return i + 1
     word.text += "\0"
     word.parts.append(text[i : end + 1])
     return end + 1
 
 
+def read_quoted(text: str, i: int, end: int, word: Word, escapes: str = '$`"\\\n') -> None:
+    """Take what stands between double quotes, or in a heredoc, into the word."""
+    while i < end:
+        if text[i] in "$`":
+            i = read_part(text, i, word)
+        elif text[i] == "\\" and text[i + 1 : i + 2] and text[i + 1] in escapes:
+            word.text += text[i + 1].strip("\n")
+            i += 2
+        else:
+            word.text += text[i]
+            i += 1
+
+
+def read_heredocs(text: str, i: int, items: list[Word | Sign], opened: list[tuple[int, bool]]) -> int:
+    """`i` is behind the line with the `<<`. Returns where the text goes on behind the bodies."""
+    for at, quoted in opened:
+        start, body, tabs = i, Word(), items[at] == "<<-"
+        end = after = len(text)
+        while i < len(text):
+            line = text[i:].partition("\n")[0]
+            if (line.lstrip("\t") if tabs else line) == getattr(items[at + 1], "text", ""):
+                end, after = i, i + len(line) + 1
+                break
+            i += len(line) + 1
+        if quoted:
+            body.text = text[start:end]
+        else:
+            read_quoted(text, start, end, body, "$`\\\n")
+        items[at : at + 2] = [Sign("<<<"), body]
+        i = min(after, len(text))
+    opened.clear()
+    return i
+
+
 def shell(text: str) -> list[Word | Sign]:
     """The words and signs of a command. ValueError if it can't be read, for one with an unclosed quote."""
     items: list[Word | Sign] = []
     word: Word | None = None
+    opened: list[tuple[int, bool]] = []  # heredocs whose text is still to come: where the << is, and if it is taken as it is
     i = 0
     try:
         while i < len(text):
             char = text[i]
             if char.isspace() or char in "|&;<>()":
-                sign = re.compile(r"\n|[^\S\n]+|<<<|[|&;]+|[<>&]+|[()]").match(text, i)
+                sign = re.compile(r"\n|[^\S\n]+|<<<|<<-?|[|&;]+|[<>&]+|[()]").match(text, i)
                 assert sign
                 word, i = None, sign.end()
                 if sign[0].strip() or char == "\n":
                     items.append(Sign(sign[0]))
+                if char == "\n" and opened:
+                    i = read_heredocs(text, i, items, opened)
                 continue
             if char == "#" and word is None:
                 end = text.find("\n", i)
@@ -122,9 +180,11 @@ def shell(text: str) -> list[Word | Sign]:
                 continue
             if word is None:
                 word = Word()
+                if items and items[-1] in ("<<", "<<-") and isinstance(items[-1], Sign):
+                    opened.append((len(items) - 1, bool(re.match(r"[^\s|&;<>()]*[\\'\"]", text[i:]))))
                 items.append(word)
             if char == "\\":
-                word.text += text[i + 1]
+                word.text += text[i + 1 : i + 2] or char
                 i += 2
             elif char == "'":
                 end = text.index("'", i + 1)
@@ -140,15 +200,7 @@ def shell(text: str) -> list[Word | Sign]:
             elif char == '"' or text[i : i + 2] == '$"':
                 i = text.index('"', i) + 1
                 end = closing(text, i, '"')
-                while i < end:
-                    if text[i] in "$`":
-                        i = read_part(text, i, word)
-                    elif text[i] == "\\" and text[i + 1] in '$`"\\\n':
-                        word.text += text[i + 1].strip("\n")
-                        i += 2
-                    else:
-                        word.text += text[i]
-                        i += 1
+                read_quoted(text, i, end, word)
                 i = end + 1
             elif char in "$`":
                 i = read_part(text, i, word)
@@ -212,10 +264,12 @@ def connection_cmd(text: str) -> str:
     if not lines or lines[0].rstrip() != "---":
         return ""
     end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip() == "---"), len(lines))
-    for i, line in enumerate(lines[:end]):
-        if found := re.fullmatch(r"connection_cmd\s*:(?:\s+(.*))?", line):
-            after = next((j for j in range(i + 1, end) if lines[j].strip() and not lines[j][0].isspace()), end)
-            return value((found[1] or "").strip(), lines[i + 1 : after]).strip()
+    settings = [(i, found) for i, line in enumerate(lines[:end]) if (found := re.fullmatch(r"connection_cmd\s*:(?:\s+(.*))?", line))]
+    if len(settings) > 1:
+        raise Refused("connection_cmd is in the file more than once; keep one of them and put a # in front of the others")
+    for i, found in settings:
+        after = next((j for j in range(i + 1, end) if lines[j].strip() and not lines[j][0].isspace()), end)
+        return value((found[1] or "").strip(), lines[i + 1 : after]).strip()
     return ""
 
 
@@ -251,6 +305,13 @@ def literal(command: str) -> str | None:
     return args[0] if len(args) == 1 and SCHEME.match(args[0]) else None
 
 
+def set_by_default(word: Word) -> Iterator[tuple[str, Word]]:
+    """The variables that a `${NAME:=value}` in the word sets."""
+    for part in word.parts:
+        if isinstance(part, str) and (found := re.fullmatch(r"\$\{(\w+):?=(.*)\}", part, re.DOTALL)):
+            yield found[1], Word("\0", ["${_:-" + found[2] + "}"])
+
+
 def substituted(part: str | Word) -> str:
     """The command in a `$(...)` or in backticks."""
     if isinstance(part, Word):
@@ -258,125 +319,256 @@ def substituted(part: str | Word) -> str:
     return part[2:-1] if part[:2] == "$(" else part[1:-1] if part[0] == "`" else ""
 
 
-def commands(text: str) -> Iterator[list[Word | Sign]]:
-    """The simple commands of a command, also those inside `$(...)`, backticks and `sh -c '...'`."""
-    simple: list[Word | Sign] = []
+@dataclass
+class Simple:
+    """One command of a command line, up to the next `|`, `;` or the like."""
+
+    items: list[Word | Sign]
+    piped: Simple | None = None  # the command whose output it reads
+
+    @cached_property
+    def words(self) -> list[Word]:
+        """Its words, without the files it reads and writes."""
+        return [item for before, item in zip([Sign(), *self.items], self.items) if isinstance(item, Word) and not (isinstance(before, Sign) and re.search("[<>]", before))]
+
+    @cached_property
+    def variables(self) -> list[Word]:
+        """The words that set a variable of the shell, or of this command."""
+        first = next((i for i, word in enumerate(self.words) if not ASSIGNMENT.fullmatch(word.text)), len(self.words))
+        return self.words if self.names[0] in ("export", "declare", "typeset", "local", "readonly") else self.words[:first]
+
+    @cached_property
+    def given(self) -> list[Word]:
+        """What `<<<` or a heredoc passes to it."""
+        return [item for before, item in zip([Sign(), *self.items], self.items) if isinstance(item, Word) and isinstance(before, Sign) and before == "<<<"]
+
+    @cached_property
+    def names(self) -> list[str]:
+        """Its words without a folder in front, to see which program gets a word: the first is not enough for `docker exec app php`."""
+        return [os.path.basename(word.text) for word in self.words if not ASSIGNMENT.fullmatch(word.text)] or [""]
+
+    @cached_property
+    def uses(self) -> set[str]:
+        """Which of the KINDS are among them."""
+        return {kind for kind, name in KINDS.items() if any(map(name.fullmatch, self.names))}
+
+    @cached_property
+    def only_prints(self) -> bool:
+        return bool(PRINTING.fullmatch(self.names[0])) and "program" not in self.uses
+
+    def printed(self) -> list[Word]:
+        """What an echo or printf prints, and what is passed on by one that only gets text."""
+        args = self.words[1:]
+        if self.names[0] == "echo":
+            return [word for word in args if not re.fullmatch(r"-[neE]+", word.text)]
+        if self.names[0] == "printf":
+            return self.formatted()[-1:]
+        return self.given
+
+    def formatted(self) -> list[Word]:
+        """The words of a printf, but the arguments stand in the format, where they go."""
+        words = self.words[1:]
+        at = 0
+        while at < len(words) and words[at].text in ("-v", "--"):
+            at += 2 if words[at].text == "-v" else 1
+        form, args = (words[at : at + 1] or [Word()])[0], words[at + 1 :]
+        filled = Word()
+        while True:
+            parts, before = iter(form.parts), len(args)
+            for piece in re.split(r"(\0|%%|%[-.\d]*[a-z]|\\\w)", form.text):
+                if piece == "\0" or re.fullmatch(r"%[-.\d]*[a-z]", piece):
+                    filled.text += "\0"
+                    filled.parts.append(next(parts) if piece == "\0" else args.pop(0) if args else Word("\1"))
+                elif not re.fullmatch(r"\\\w", piece):
+                    filled.text += piece.replace("%%", "%")
+            if not args or len(args) == before:  # printf starts again as long as there are arguments
+                return [*words[:at], *args, filled]
+
+    @cached_property
+    def scripts(self) -> list[Word]:
+        """The words that a shell runs, as in `sh -c '...'` or `ssh host '...'`."""
+        scripts = []
+        in_shell, before = False, ""
+        for word in [*self.words[len(self.variables) :], *self.given]:
+            if in_shell or SHELL.fullmatch(os.path.basename(word.text)):
+                script = in_shell and (bool(re.fullmatch(r"-\w*c", before)) or word in self.given)
+                in_shell = True
+            else:
+                script = bool(re.search(r"\s", word.text)) and not (word.text[0] == "-" or WHOLE.match(word.text) or self.only_prints or "program" in self.uses)
+            if script and readable(word.text.replace("\0", "$_")):
+                scripts.append(word)
+            before = word.text
+        return scripts
+
+    def is_plain(self, word: Word) -> bool:
+        """Is a NAME=value in it a name and a value, and nothing more?"""
+        return any(word is one for one in self.variables) or not ("program" in self.uses or any(word is one for one in self.scripts))
+
+
+def commands(text: str, inside: bool = True) -> Iterator[Simple]:
+    """The simple commands of a command, with `inside` also those in `$(...)` and backticks."""
+    simple = Simple([])
     for item in [*shell(text), Sign("\n")]:
-        if isinstance(item, Sign) and re.fullmatch(r"[|&;()\n]+", item):
+        if not isinstance(item, Sign) or not re.fullmatch(r"[|&;()\n]+", item):
+            simple.items.append(item)
+        elif simple.items or item != "\n":
+            while simple.items and isinstance(simple.items[0], Word) and simple.items[0].text in KEYWORDS:
+                del simple.items[0]
             yield simple
-            simple = []
-            continue
-        if isinstance(item, Word):
-            inside = [*map(substituted, item.parts)]
-            before = [word.text for word in simple if isinstance(word, Word)]
-            if before and re.fullmatch(r"-\w*c", before[-1]) and any(os.path.basename(word) in SHELLS for word in before):
-                inside.append(item.text.replace("\0", "$_"))
-            for part in filter(readable, inside):
-                yield from commands(part)
-        simple.append(item)
+            for word in [*simple.words, *simple.given]:
+                if inside:
+                    for part in filter(None, map(substituted, word.parts)):
+                        yield from commands(part)
+            for script in simple.scripts:
+                yield from commands(script.text.replace("\0", "$_"))
+            simple = Simple([], simple if item in ("|", "|&") else None)
 
 
 class Search:
-    """Looks for a password written into a command."""
+    """Looks for a password written into a command. ValueError if the command can't be read."""
 
     def __init__(self, command: str) -> None:
         self.simple = [*commands(command)]
-        self.assigned: dict[str, Word] = {}  # variables that get a literal value
-        for word in self.words():
-            if found := ASSIGNMENT.fullmatch(word.text):
-                given = word.cut(found.start(2), found.end(2))
-                if self.written(given):
-                    self.assigned[found[1]] = given
+        self.told: dict[str, str] = {}  # what is known of a variable, a default or a `$(...)`
+        self.assigned: dict[str, Word] = {}
+        for simple in self.simple:
+            for word in simple.words:
+                if (found := ASSIGNMENT.fullmatch(word.text)) and not any(word is script for script in simple.scripts):
+                    self.assign(found[1], Word(found[2], word.parts[word.text.count("\0", 0, found.start(2)) :]))
+                for name, default in set_by_default(word):
+                    self.assign(name, default)
+            if simple.names[0] == "printf" and "-v" in simple.names[:-1]:
+                self.assign(simple.names[simple.names.index("-v") + 1], simple.formatted()[-1])
 
-    def words(self) -> Iterator[Word]:
-        return (item for simple in self.simple for item in simple if isinstance(item, Word))
+    def assign(self, name: str, word: Word) -> None:
+        if written(self.filled(word)):  # of two values the one that is written there counts
+            self.assigned[name] = word
+            self.told.clear()
 
-    def written(self, word: Word) -> bool:
-        """Is any of it literal text, here or where a part of it comes from?"""
-        return bool(re.search(r"""[^\0\s'".,+()]""", word.text)) or any(map(self.brings_text, word.parts))
+    def filled(self, word: Word) -> str:
+        """The word's text with everything the command itself tells in it."""
+        parts = iter(word.parts)
+        text = re.sub("\0", lambda _: self.known(next(parts, "")), word.text)
+        if len(text) > 200_000:
+            raise ValueError("too long")
+        return text
 
-    def brings_text(self, part: str | Word) -> bool:
+    def known(self, part: str | Word) -> str:
         if isinstance(part, Word):
-            return self.written(part)
-        if found := re.fullmatch(r"\$\{?(\w+)(?:(:?[-=+])(.*)|\W.*)?\}?", part, re.DOTALL):
-            default = (found[3] or "").rstrip("}")
-            return found[1] in self.assigned or (readable(default) and any(isinstance(item, Word) and self.written(item) for item in shell(default)))
-        inside = substituted(part)
-        return readable(inside) and any(self.written(word) for simple in commands(inside) for word in printed(simple))
+            return self.filled(part)
+        if part not in self.told:
+            self.told[part] = "\0"  # as long as it is being looked up: A=$A
+            self.told[part] = self.look_up(part)
+        return self.told[part]
+
+    def look_up(self, part: str) -> str:
+        if found := re.fullmatch(r"\$(?:\{[!#]?)?(\w+)(?:(:?[-=+])(.*)\}|\W.*)?", part, re.DOTALL):
+            if found[1] in self.assigned and written(value := self.filled(self.assigned[found[1]])):
+                return value
+            default = found[3] or ""
+            return " ".join(self.filled(word) for word in shell(default) if isinstance(word, Word)) if readable(default) else default or "\0"
+        texts = [self.filled(word) for simple in commands(substituted(part), inside=False) for word in simple.printed()]
+        return " ".join(texts) if any(map(written, texts)) else "\0"
 
     def found(self) -> bool:
         for simple in self.simple:
-            words = with_printf_filled_in(simple)
-            for word in words:
-                assigned = ASSIGNMENT.fullmatch(word.text)
-                if assigned and SECRET_NAME.fullmatch(assigned[1]) and not SWITCH.fullmatch(assigned[2]) and self.written(word.cut(assigned.start(2), assigned.end(2))):
+            fed = [*(simple.piped.printed() if simple.piped else []), *simple.given]
+            for word in [*simple.words, *simple.given, *(simple.printed() if simple.names[0] == "printf" else [])]:
+                text = self.filled(word)
+                if "xargs" in simple.uses:
+                    text = text.replace(self.replaced_by_xargs(simple), "\1")
+                if assigns_password(text, simple, simple.is_plain(word)) or any(map(written, url_passwords(text, simple))):
                     return True
-                if any(map(self.written, url_passwords(word, program=words[0].text in PATTERN_TOOLS))):
+                if any(SECRET_NAME.fullmatch(name) and written(self.filled(default)) for name, default in set_by_default(word)):
+                    return True
+                brought = (self.filled(other) for other in fed if other is not word)
+                if any("\1" in password for password in url_passwords(text, simple)) and any(re.search(r"\w", re.sub(r'"[^"]*"\s*:|\\\w', "", text)) for text in brought):
                     return True
         return False
 
-
-def printed(simple: list[Word | Sign]) -> Iterator[Word]:
-    """What an echo or printf prints, and what `<<<` passes on."""
-    words = [item for item in simple if isinstance(item, Word)]
-    name = words[0].text if words else ""
-    for before, item in zip([Sign(), *simple], simple):
-        if not isinstance(item, Word) or item is words[0]:
-            continue
-        if before == "<<<" or (name == "echo" and not re.fullmatch(r"-[neE]+", item.text)):
-            yield item
-        elif name == "printf":
-            text = re.sub(r"%[-.\d]*\w|\\\w", "", item.text) if item is words[1] else item.text
-            yield Word(text, item.parts)
+    @staticmethod
+    def replaced_by_xargs(simple: Simple) -> str:
+        """What xargs puts its input in the place of."""
+        options = re.search(r"\0-I(?:\0?)([^\0]+)", "\0" + "\0".join(simple.names))
+        return options[1] if options else "{}"
 
 
-def with_printf_filled_in(simple: list[Word | Sign]) -> list[Word]:
-    """The words of a command. In printf's format, the arguments stand where they go."""
-    words = [item for item in simple if isinstance(item, Word)]
-    if len(words) < 2 or words[0].text != "printf":
-        return words
-    form, args = words[1], iter(words[2:])
-    filled = Word()
-    parts = iter(form.parts)
-    for piece in re.split(r"(\0|%%|%[-.\d]*[a-z])", form.text):
-        if piece == "\0" or re.fullmatch(r"%[-.\d]*[a-z]", piece):
-            filled.text += "\0"
-            filled.parts.append(next(parts) if piece == "\0" else next(args, Word()))
-        else:
-            filled.text += piece
-    return [filled, *words[2:]]
+def written(text: str) -> bool:
+    """Is any of it literal text, and not one that only stands for something, like *** or PASSWORD?"""
+    return bool(re.search(r"""[^\0\1\s'".,+()]""", text)) and not STAND_IN.fullmatch(text)
 
 
-def url_passwords(word: Word, program: bool = False) -> Iterator[Word]:
+def masked(text: str, simple: Simple, whole: bool = False) -> str:
+    """The text with a \1 for each part that the program works out."""
+    text = PROGRAM_VARIABLE.sub(lambda m: m[0] if (whole or simple.only_prints) and not SECRET_NAME.fullmatch(m[1]) else "\1", text)
+    text = re.sub(FIELD, "\1", text) if whole else TEMPLATE.sub("\1", text)
+    return text.replace("&", "\1") if "pattern" in simple.uses else text
+
+
+WHOLE = re.compile(r"(?:-*[\w-]+=)?" + SCHEME.pattern)
+
+
+def url_passwords(text: str, simple: Simple) -> Iterator[str]:
     """What stands in the password's place of the URLs in a word: between the first `:` and the last `@`, as the converter reads it."""
-    text = word.text
-    whole = not program and re.match(r"(?:-*[\w-]+=)?" + SCHEME.pattern, text, re.IGNORECASE)
-    if not whole:  # a program or a sentence with URLs in it: what stands for a value there is not literal either
-        text = re.sub(r"""(['"])\s*\+\s*\1""", "", text)
-        word = Word(TEMPLATE.sub(lambda m: "\0" * max(1, m[0].count("\0")), text), word.parts)
-        text = word.text
-    starts = [m.end() for m in SCHEME.finditer(text)][: 1 if whole else None]
-    for start, following in zip(starts, [*(m.start() for m in SCHEME.finditer(text))][1:] + [len(text)]):
-        end = len(text) if whole else next((i for i in range(start, following) if text[i].isspace()), following)
-        database = whole or re.search(r"mysql|maria|\0", text[:start].rpartition(" ")[2], re.IGNORECASE)
-        at = text.rfind("@", start, end)
-        if not database or at < 0:
-            # Without an @ this is a host and its port, or the start of a URL that goes on somewhere else
-            host = re.compile(r"[^\s:@/]*:([^\s@/?'\"]*)(@?)").match(text, start, end)
-            if host and (host[2] or (database and not re.match(r"\d+(?!\w)", host[1]))):
-                yield word.cut(host.start(1), host.end(1))
-            continue
-        colon = text.find(":", start, at)
-        if colon >= 0 and not (text[colon + 1 : at] == "&" and not whole):  # sed's & is what it found
-            yield word.cut(colon + 1, at)
+    whole = bool(WHOLE.match(text)) and "pattern" not in simple.uses  # in a sed or grep command even that is a program
+    if not whole:
+        text = re.sub(r"\\([@/])", r"\1", text)
+        text = re.sub(r"""['"`]\s*[+.]\s*['"`]""", "", text)  # "a" + "b"
+        if found := re.fullmatch(r"[\w.%-]+:(?!//)([^\s@]+)@(?!sha\d+:|\d)[\w.\0\1(-]+[^\s@]*", text):  # a URL without its scheme
+            yield masked(found[1], simple)
+    for scheme in SCHEME.finditer(text):
+        rest = text[scheme.end() :] if whole else text[scheme.end() : scheme.end() + 5000]
+        if "awk" in simple.uses:  # "a" "b", and "a" name "b"
+            rest = re.sub(r'"\s*(?:\$?\w+(?:\[[^][]*\])?|\$\([^()]*\))\s*"', "\1", re.sub(r'"\s*"', "", rest))
+        rest = masked(rest, simple, whole)
+        if not whole:
+            rest = rest[: url_end(text[: scheme.start()], rest, simple)]
+        before, at, _ = rest.rpartition("@")
+        if at:
+            yield before.partition(":")[2]
+        # Without an @ this is a host and its port, or the start of a URL that goes on somewhere else
+        elif re.search(r"mysql|maria|\0", scheme[0], re.IGNORECASE) and (host := re.match(r"(?:\[[^]]*\]|[^\s:@/]*):([^\s@/?'\"]*)", rest)):
+            if re.search(r"\w", host[1]) and not re.match(r"\d+(?!\w)", host[1]):
+                yield host[1]
+        if whole:
+            break
+
+
+def url_end(before: str, rest: str, simple: Simple) -> int:
+    """Where a URL in a program or a sentence ends: at a space, the next URL, a quote that closes it, or the end of sed's s#...#...#."""
+    ends = [r"\s", r"""['"`](?=[\s,;)\]}]|$)""", rf"(?<!:){SCHEME.pattern}"]
+    if simple.uses & {"pattern", "perl"} and (marks := re.findall(r"(?:^|[\s;{}\d$/!])s([^\w\s\\{(\[])", before)):
+        ends.append(re.escape(marks[-1]))
+    return min((found.start() for end in ends if (found := re.search(end, rest))), default=len(rest))
+
+
+def assigns_password(text: str, simple: Simple, plain: bool = False) -> bool:
+    """Is there a DB_PASSWORD=... or a "password": "..." in it, with a value that is written there?"""
+    if "pattern" in simple.uses and not plain:
+        return False
+    quoted = re.finditer(r"""(?<![\w.-])([A-Za-z_][\w.-]*)['"]?\s*(?:=>|[=:])\s*(['"])(.+?)\2""", text, re.DOTALL)
+    values = [(found[1], masked(found[3], simple)) for found in quoted if not SECRET_NAME.fullmatch(found[3])]
+    for found in re.finditer(r"(?:^|(?<=[\s=,&;?]))-*([A-Za-z_][\w.-]*)\+?=", text):
+        value = text[found.end() :]
+        if plain and not found.start():
+            values.append((found[1], masked(value, simple, whole=True)))
+        elif "program" in simple.uses and (found.start() or re.search(r"[\s;()\[\]]", value)):
+            break  # python's password=os.environ["PW"]
+        else:
+            values.append((found[1], re.split(r"[\s;&,]", masked(value, simple))[0] if value[:1] != "=" else ""))
+    return any(SECRET_NAME.fullmatch(name) and not SWITCH.fullmatch(value) and written(value) for name, value in values)
 
 
 def holds_password(command: str) -> bool:
-    if readable(command):
-        found = Search(command).found()
-    else:  # the shell won't run it either, so it may be anything
-        found = any(map(Search("").written, url_passwords(Word(" " + command))))
-    return found or any(holds_password(comment[1]) for comment in re.finditer(r"(?m)(?:^|\s)#(.*)", command))
+    """ValueError if the command can't be read."""
+    if Search(command).found():
+        return True
+    for comment in re.finditer(r"(?m)(?:^|\s)#(.*)", command):
+        text = comment[1].replace(":password@", ":***@")  # says what a URL looks like
+        sentence = Simple([])
+        if assigns_password(text, sentence) or any(map(written, url_passwords(" " + text, sentence))) or (readable(text) and holds_password(text)):
+            return True
+    return False
 
 
 def main(argv: list[str]) -> str:
@@ -385,7 +577,7 @@ def main(argv: list[str]) -> str:
     if len(argv) != 1 + want_url or argv == ["--url"]:
         raise Refused("usage: connection_cmd.py [--url] <settings file>")
     path = os.path.abspath(argv[-1])
-    command = connection_cmd(Path(path).read_text(encoding="utf-8-sig").replace("\0", " "))
+    command = connection_cmd(Path(path).read_text(encoding="utf-8-sig").translate({0: " ", 1: " "}))
     if not command:
         print(f"no connection_cmd in {path}", file=sys.stderr)
         sys.exit(1)
@@ -396,11 +588,15 @@ def main(argv: list[str]) -> str:
         return url
     if url is not None:
         return shlex.join(["python3", os.path.abspath(__file__), "--url", path])
-    if holds_password(command):
+    try:
+        refused = "seems to hold a password that can't be taken out of it" if holds_password(command) else ""
+    except (ValueError, RecursionError):
+        refused = "can't be read here (is a quote missing?) and may hold a password"
+    if refused:
         raise Refused(
-            f"connection_cmd in {path} seems to hold a password that can't be taken out of it, so it is not shown here. Move the URL to a file of"
-            " its own and let connection_cmd read that file: see 'A URL you have' in references/local-settings.md. If there is no password in the"
-            " command, put it into a script of yours and let connection_cmd run that"
+            f"connection_cmd in {path} {refused}, so it is not shown here. If there is a password in it, move the URL to a file of its own and let"
+            " connection_cmd read that file: see 'A URL you have' in references/local-settings.md. If there is none, put the command into a script"
+            " of yours and let connection_cmd run that"
         )
     return command
 

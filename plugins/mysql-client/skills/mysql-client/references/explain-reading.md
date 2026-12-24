@@ -17,7 +17,15 @@ SET SESSION sql_select_limit = DEFAULT;
 EXPLAIN FORMAT=TRADITIONAL SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY;
 ```
 
-`EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them. It rarely stops an `EXPLAIN` without `ANALYZE`: only seen from MariaDB 11.4, for a view with a subquery in its `FROM`.
+`EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them.
+
+**On MariaDB `ERROR 1104` also stops an `EXPLAIN` without `ANALYZE`** when a part that has to be worked out first reads more than about a million rows: a subquery with `GROUP BY` in the `FROM` or in an `IN (…)`, such a CTE or view, and from 11.4 also a `= (SELECT MAX(…) …)`. `EXPLAIN` doesn't run the query, so lift that limit for it, in the same invocation and only there:
+
+```sql
+SET SESSION sql_select_limit = DEFAULT;
+SET SESSION max_join_size = 1000000000000;
+EXPLAIN FORMAT=TRADITIONAL SELECT * FROM (SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY customer_id) x WHERE n > 5;
+```
 
 **`EXPLAIN` of an `UPDATE`, `DELETE`, `INSERT` or `REPLACE`** fails with `ERROR 1792` in the read-only session the skill opens, although it would change nothing. Explain `SELECT *` with the same tables, `WHERE`, `ORDER BY` and `LIMIT` instead (for `INSERT ... SELECT`, its `SELECT`):
 

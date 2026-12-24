@@ -23,7 +23,7 @@ Then run check 10: call the plugin's `vpn_status` tool once, as the checklist sa
 ### 2. Existing settings file?
 Run check 5. If it finds a file, Read it, show its frontmatter, and ask the user: *Keep as-is* / *Reconfigure (overwrite)* / *Abort*. Stop on Keep or Abort. If the file isn't in the current folder, say where it is and what it covers: everything under its `project=` folder and, if that is in the main checkout, the same folder in every worktree. Then offer a fourth answer: *Separate file for this folder*.
 
-Settle where the file goes: overwriting → where it is. A separate file → the current folder. None yet → the `new=` folder check 5 printed, where every subfolder and worktree finds it. If that isn't the current folder, name it and let the user choose the current folder instead. `<project>` below is the folder chosen here.
+Settle where the file goes: overwriting → where it is. A separate file → the current folder. None yet → the `new=` folder check 5 printed, where every subfolder and worktree finds it (a bare repository has no main checkout: there the file counts only for this worktree, so say that each worktree needs its own). If that isn't the current folder, name it and let the user choose the current folder instead. `<project>` below is the folder chosen here.
 
 ### 3. Pick the mode
 Ask the user — "Which mode should this project use?":

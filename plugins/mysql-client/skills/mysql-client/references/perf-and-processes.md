@@ -150,7 +150,7 @@ Built on top of `performance_schema` with friendlier views. While `performance_s
 - `sys.schema_table_statistics` — per-table read/write/lock stats.
 - `sys.schema_unused_indexes` — exactly what it sounds like (caveat: same sample-window warning).
 - `sys.innodb_buffer_stats_by_table` — what's hot in the buffer pool.
-- `sys.session` — the connections of `information_schema.processlist` with extra columns (latencies, current statement progress). On MySQL 5.7 `--safe-updates` refuses it (`ERROR 1104`), as it does `sys.processlist`, the same with background threads, on every MySQL.
+- `sys.session` — the connections of `information_schema.processlist` with extra columns (latencies, current statement progress). `--safe-updates` refuses it (`ERROR 1104`) on MySQL 5.7, and on MySQL 8.0 and later once more than about 230 connections have been open at the same time since the server started. It refuses `sys.processlist`, the same with background threads, on every MySQL. Use `information_schema.processlist` then, as in the query at the top.
 
 Example:
 
