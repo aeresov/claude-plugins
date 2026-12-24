@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The user presses Esc, or a delegated agent is stopped: the client cancels a call the server is working on, or one that
 waits behind it. Up to 0.15.2 that could end the server, and a connect cancelled while it waited opened its tunnel anyway.
+Up to 0.15.3 a connect cancelled while it ran left its tunnel up, with nobody to close it.
 The real server runs here on in-memory streams, so that each test decides when an answer is read."""
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
+
+from _fakes import FakeConfig, FakeConfigManager, FakeSession, FakeSessionManager
 
 
 class Client:
@@ -36,6 +39,9 @@ class Client:
         """The next answer: its request's id, and ``"result"`` or the error's message."""
         message = (await self._from_server.receive()).message.model_dump(exclude_none=True)
         return message["id"], message["error"]["message"] if "error" in message else "result"
+
+    async def hang_up(self) -> None:
+        await self._to_server.aclose()
 
     async def until_an_answer_waits_to_be_read(self) -> None:
         while not self._from_server.statistics().tasks_waiting_send:
@@ -63,6 +69,10 @@ class SlowConnect:
             await anyio.sleep(0.001)
 
 
+def opened(server: Any, name: str) -> Any:
+    return server.VpnConnectedOk(profile_name=name, session=server.SessionView(path="unit", config_name=name, status="CONNECTED"), overrides_applied={})
+
+
 @pytest.fixture
 def connect(server, monkeypatch) -> SlowConnect:
     slow = SlowConnect(server.VpnError(message="connect ended"))
@@ -70,6 +80,19 @@ def connect(server, monkeypatch) -> SlowConnect:
     monkeypatch.setattr(server, "_ovpn2_start", slow)
     monkeypatch.setattr(server, "_ovpn2_status", lambda: server.VpnStatusOk(session_count=0, sessions=[]))
     return slow
+
+
+@pytest.fixture
+def closed(server, connect, monkeypatch) -> list[tuple[str, int]]:
+    """The tunnels that were closed, each with how many connects had started by then."""
+    names: list[tuple[str, int]] = []
+
+    def disconnect(profile_name: str) -> Any:
+        names.append((profile_name, len(connect.started)))
+        return server.VpnDisconnectedOk(profile_name=profile_name, session_cleared=True)
+
+    monkeypatch.setattr(server, "_ovpn2_disconnect", disconnect)
+    return names
 
 
 @pytest.fixture
@@ -146,6 +169,89 @@ def test_cancelling_the_running_call_leaves_the_server_up(connect, talk, ends_in
         assert await client.answer() == (2, "result")
 
     talk(conversation)
+
+
+async def cancel_while_running(client: Client, connect: SlowConnect, tool: str = "vpn_connect", **arguments: Any) -> None:
+    await client.call(1, tool, **(arguments or {"profile_name": "first"}))
+    await connect.until_started()
+    await client.cancel(1)
+    assert await client.answer() == (1, "Request cancelled")
+
+
+@pytest.mark.parametrize("tool", ["vpn_connect", "vpn_connect_ephemeral"])
+def test_a_connect_cancelled_while_it_runs_closes_the_tunnel_it_opened(server, connect, closed, talk, tmp_path, monkeypatch, tool):
+    # Nobody gets the answer of a cancelled call, so nobody would know that this tunnel is theirs to close.
+    monkeypatch.setattr(server, "_ovpn2_existing", lambda _name: None)
+    (tmp_path / "a.ovpn").write_text("client\n")
+    name, arguments = ("first", {"profile_name": "first"}) if tool == "vpn_connect" else ("ovpn-od-1", {"ovpn_path": str(tmp_path / "a.ovpn"), "session_id": "1"})
+    connect.answer = opened(server, name)
+
+    async def conversation(client: Client) -> None:
+        await cancel_while_running(client, connect, tool, **arguments)
+        await client.call(2, "vpn_connect", profile_name=name)  # for the same tunnel: must not find the one about to go
+        connect.release.set()
+        assert await client.answer() == (2, "result")
+
+    talk(conversation)
+    assert connect.started == [name, name]
+    assert closed == [(name, 1)]  # before the second connect, whose own tunnel stays
+
+
+def test_on_openvpn3_too(server, talk, wire_managers, monkeypatch):
+    connect, session = SlowConnect(None), FakeSession()
+    monkeypatch.setattr(session, "Connect", lambda: connect("first"))
+    monkeypatch.setattr(server, "_backend", lambda: "openvpn3")
+    wire_managers(config_mgr=FakeConfigManager(configs_by_name={"first": [FakeConfig(name="first")]}), session_mgr=FakeSessionManager(new_tunnel_session=session))
+
+    async def conversation(client: Client) -> None:
+        await cancel_while_running(client, connect)
+        connect.release.set()
+        await client.call(2, "vpn_status")
+        assert await client.answer() == (2, "result")
+
+    talk(conversation)
+    assert session.disconnect_calls == 1
+
+
+def test_a_client_that_hangs_up_while_a_connect_runs_leaves_no_tunnel(server, connect, closed, talk):
+    connect.answer = opened(server, "first")
+
+    async def conversation(client: Client) -> None:
+        await client.call(1, "vpn_connect", profile_name="first")
+        await connect.until_started()
+        await client.hang_up()
+        connect.release.set()
+
+    talk(conversation)
+    assert closed == [("first", 1)]
+
+
+def test_a_cancelled_connect_leaves_a_tunnel_alone_that_was_up_before(server, connect, closed, talk):
+    connect.answer = server.VpnAlreadyConnected(profile_name="first", session=opened(server, "first").session)
+
+    async def conversation(client: Client) -> None:
+        await cancel_while_running(client, connect)
+        connect.release.set()
+        await client.call(2, "vpn_status")
+        assert await client.answer() == (2, "result")
+
+    talk(conversation)
+    assert closed == []
+
+
+def test_a_tunnel_that_cannot_be_closed_is_named_in_the_log(server, connect, talk, monkeypatch, capfd):
+    monkeypatch.setattr(server, "_ovpn2_disconnect", lambda name: server.VpnError(profile_name=name, message="sudo refused"))
+    connect.answer = opened(server, "first")
+
+    async def conversation(client: Client) -> None:
+        await cancel_while_running(client, connect)
+        connect.release.set()
+        await client.call(2, "vpn_status")
+        assert await client.answer() == (2, "result")
+
+    talk(conversation)
+    log = capfd.readouterr().err
+    assert "'first'" in log and "still up" in log and "sudo refused" in log
 
 
 def test_calls_run_one_at_a_time_in_the_order_they_came(connect, talk):

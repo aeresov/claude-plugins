@@ -12,6 +12,7 @@ run in transient systemd units (``ovpn2.py``)."""
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import importlib
 import os
@@ -144,7 +145,10 @@ def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         async def call(*args: Any, **kwargs: Any) -> Any:
             def turn() -> Any:
                 anyio.from_thread.check_cancelled()  # cancelled between getting the turn and this thread's start
-                return fn(*args, **kwargs)
+                result = fn(*args, **kwargs)
+                if isinstance(result, VpnConnectedOk):
+                    _close_if_cancelled(result.profile_name)
+                return result
 
             try:
                 return await anyio.to_thread.run_sync(turn, limiter=_TURNS)
@@ -157,6 +161,17 @@ def _tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         return fn
 
     return register
+
+
+def _close_if_cancelled(profile_name: str) -> None:
+    """Nobody gets the answer of a cancelled connect, so nobody would know that the tunnel it opened is theirs to close.
+    That includes a client that hung up. Runs within the connect's turn: the next call must not find this tunnel."""
+    try:
+        anyio.from_thread.check_cancelled()
+    except asyncio.CancelledError:
+        outcome = vpn_disconnect(profile_name)
+        state = f"still up: {outcome.message}" if isinstance(outcome, VpnError) else "closed again"
+        print(f"openvpn-mcp: the connect to {profile_name!r} was cancelled while it ran; its tunnel is {state}", file=sys.stderr)
 
 
 def _keep_cancellation_in_its_request() -> None:

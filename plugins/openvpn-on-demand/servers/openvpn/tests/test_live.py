@@ -16,13 +16,16 @@ import shutil
 import socket
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, McpError, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification
+
+T = TypeVar("T")
 
 BACKEND = os.environ.get("OPENVPN_OD_LIVE", "")
 pytestmark = pytest.mark.skipif(not BACKEND, reason="opens real tunnels; set OPENVPN_OD_LIVE=openvpn2 or openvpn3")
@@ -46,6 +49,7 @@ cert server.crt
 key server.key
 keepalive 2 10
 verb 3
+writepid server.pid
 """
 CLIENT = "client\ndev tun\nproto udp\nremote 198.51.100.6 1194\nnobind\nremote-cert-tls server\n"
 # Says one word to whoever connects. It is random, so nothing but this server can have said it.
@@ -74,6 +78,8 @@ class Vpn:
     def __init__(self, folder: Path) -> None:
         self.profile = folder / "client.ovpn"
         self.log = folder / "server.log"
+        self.pid = folder / "server.pid"
+        self.plugin_log = folder / "plugin.log"
         self.word = secrets.token_hex(8)
         self.launcher = folder / "plugin" / "scripts" / "launch.sh"
 
@@ -84,19 +90,34 @@ class Vpn:
         except OSError:
             return False
 
+    def session(self, conversation: Callable[[ClientSession], Awaitable[T]]) -> T:
+        async def talk() -> T:
+            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | {"OPENVPN_OD_BACKEND": BACKEND}
+            with self.plugin_log.open("w") as log:
+                async with stdio_client(StdioServerParameters(command="bash", args=[str(self.launcher)], env=env), errlog=log) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        return await conversation(session)
+
+        return asyncio.run(asyncio.wait_for(talk(), 180))
+
     def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
         """One tool call from a client of its own, like a session that finds the tunnel of an earlier one."""
 
-        async def talk() -> dict[str, Any]:
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | {"OPENVPN_OD_BACKEND": BACKEND}
-            async with stdio_client(StdioServerParameters(command="bash", args=[str(self.launcher)], env=env)) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    answer = await session.call_tool(tool, arguments)
-                    assert not answer.isError and answer.structuredContent, answer
-                    return answer.structuredContent["result"]
+        async def conversation(session: ClientSession) -> dict[str, Any]:
+            answer = await session.call_tool(tool, arguments)
+            assert not answer.isError and answer.structuredContent, answer
+            return answer.structuredContent["result"]
 
-        return asyncio.run(asyncio.wait_for(talk(), 180))
+        return self.session(conversation)
+
+    def signal_server(self, signal: str) -> None:
+        sudo("kill", f"-{signal}", sudo("cat", str(self.pid)).strip())
+
+    def somebody_waits_for_the_server(self) -> bool:
+        """Whether packets have come in that the server hasn't read."""
+        socket_line = sudo("ip", "netns", "exec", NAMESPACE, "ss", "-H", "-u", "-a", "-n", "sport = :1194").split()
+        return int(socket_line[1]) > 0
 
     def server_log(self) -> str:
         return sudo("cat", str(self.log), check=False)
@@ -180,3 +201,31 @@ def test_a_profile_fetched_for_one_task(vpn: Vpn) -> None:
 
 def test_a_stored_profile(vpn: Vpn, stored_profile: str) -> None:
     assert_a_whole_round(vpn, stored_profile, lambda: vpn.call("vpn_connect", profile_name=stored_profile))
+
+
+def test_a_connect_cancelled_while_it_runs_leaves_no_tunnel(vpn: Vpn, stored_profile: str) -> None:
+    async def conversation(session: ClientSession) -> None:
+        connect = asyncio.create_task(session.call_tool("vpn_connect", {"profile_name": stored_profile}))
+        deadline = time.monotonic() + 20
+        while not vpn.somebody_waits_for_the_server():
+            assert time.monotonic() < deadline and not connect.done(), connect
+            await asyncio.sleep(0.1)
+        # The client numbers its requests from 0, which was `initialize`.
+        cancel = CancelledNotification(method="notifications/cancelled", params=CancelledNotificationParams(requestId=1))
+        await session.send_notification(ClientNotification(cancel))
+        with pytest.raises(McpError, match="Request cancelled"):
+            await connect
+        vpn.signal_server("CONT")
+        status = await session.call_tool("vpn_status", {})  # has its turn once the connect is over
+        assert status.structuredContent and status.structuredContent["result"]["sessions"] == [], status
+
+    # Frozen until the call is cancelled, so that the connect can't be over before.
+    vpn.signal_server("STOP")
+    try:
+        vpn.session(conversation)
+        # It did open its tunnel; without that, the rest proves nothing.
+        assert "its tunnel is closed again" in vpn.plugin_log.read_text(), f"{vpn.plugin_log.read_text()}\n{vpn.server_log()}"
+        assert not vpn.reachable()
+    finally:
+        vpn.signal_server("CONT")
+        vpn.call("vpn_disconnect", profile_name=stored_profile)
