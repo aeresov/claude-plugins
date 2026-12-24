@@ -46,7 +46,6 @@ cert server.crt
 key server.key
 keepalive 2 10
 verb 3
-disable-dco
 """
 CLIENT = "client\ndev tun\nproto udp\nremote 198.51.100.2 1194\nnobind\nremote-cert-tls server\n"
 # Says one word to whoever connects. It is random, so nothing but this server can have said it.
