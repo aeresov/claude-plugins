@@ -26,7 +26,7 @@ It prints one JSON line, e.g. `{"status": "ok", "protocol": 1, "openvpn": "OpenV
   Nothing needs restarting afterwards: the MCP server looks for a client on every call until it has one."
 
 ### 2. Backend can be driven
-- **openvpn3** — Run: `python3 -c 'import dbus'` — PASS on exit 0.
+- **openvpn3** — Run: `python3 -I -c 'import dbus'` — PASS on exit 0.
   - FAIL → "Install the `python3-dbus` package (Debian/Ubuntu: `sudo apt install python3-dbus`). `openvpn3-client` doesn't pull it in."
 - **openvpn2** — PASS if the probe says `"sudo": true` and `"helper"` is not `"stale"`.
   - SKIP (`"sudo": null`) → "This shell runs under a command sandbox (the kernel's no-new-privileges flag), where sudo cannot work whatever its rules say, so this could not be checked here. The MCP server runs outside the sandbox; run the doctor from an unsandboxed shell to check sudo."

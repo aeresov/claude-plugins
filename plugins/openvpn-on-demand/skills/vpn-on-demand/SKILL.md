@@ -1,6 +1,6 @@
 ---
 name: vpn-on-demand
-description: Connect the project's OpenVPN tunnel (openvpn3-linux, or OpenVPN 2 on hosts without it) before operations that reach private network resources — RDS/ElastiCache/MemoryDB hosts, internal hostnames, private kubectl contexts, RFC1918 targets of remote-access verbs, targets the project's AGENTS.md / CLAUDE.md marks as VPN-only (even when a tool hides the host in a config file) — and disconnect at task end. Requires that settings file — without it the skill is a no-op. Linux only. Not for localhost, Docker/compose networks, .local mDNS names, or public endpoints.
+description: Connect the project's OpenVPN tunnel (openvpn3-linux, or OpenVPN 2 on hosts without it) before operations that reach private network resources — RDS/ElastiCache/MemoryDB hosts, internal hostnames, private kubectl contexts, RFC1918 targets of remote-access verbs, targets the project's AGENTS.md / CLAUDE.md marks as VPN-only (even when a tool hides the host in a config file) — and disconnect at task end the tunnel it opened. Requires that settings file — without it the skill is a no-op. Linux only. Not for localhost, Docker/compose networks, .local mDNS names, or public endpoints.
 ---
 
 # VPN On Demand
@@ -10,7 +10,7 @@ description: Connect the project's OpenVPN tunnel (openvpn3-linux, or OpenVPN 2 
 
 This skill supports Claude Code and Codex. Resolve `../..` from this SKILL.md's directory to the absolute plugin root and substitute it for `<plugin-root>` below. Keep shell calls in the consuming project directory. Both clients intentionally share the gitignored `.claude/` settings files; no settings migration is needed.
 
-Bring the project's VPN tunnel up before a command that needs it and down at task end. The plugin's `openvpn` MCP server provides the tools; this skill decides *when* to call them.
+Bring the project's VPN tunnel up before a command that needs it and, if you opened it, down at task end. The plugin's `openvpn` MCP server provides the tools; this skill decides *when* to call them.
 
 Modes (exactly one in `.claude/openvpn-on-demand.local.md`):
 
@@ -73,7 +73,7 @@ Unsure? Check the project's AGENTS.md / CLAUDE.md / README; if still unsure, ask
 3. **Post-connect hook** — only on `connected`: run `post_connect_cmd` if set. Non-zero exit: surface it, don't tear down.
 4. **[DNS check](#dns-check)** — on `connected` and `already_connected`, per private host.
 5. **Run the user's command.** Connect once per VPN-needing block; reuse the tunnel for later VPN-gated commands and don't disconnect between them.
-6. **Disconnect at task end.** `vpn_disconnect(profile_name=<value>)`. Idempotent.
+6. **Disconnect at task end — only a tunnel you opened**: one of your own `vpn_connect` calls in this conversation, for this task or an earlier one, returned `connected` and you haven't disconnected it since (a later `already_connected` changes nothing). `vpn_disconnect(profile_name=<value>)`. Idempotent. If they only ever returned `already_connected`, the user or another session opened the tunnel and may still be using it, and `vpn_disconnect` would cut them off. Leave it up and say so in your final message. Disconnect it only when the user asks.
 7. **Post-disconnect hook** — only on `disconnected`: run `post_disconnect_cmd` if set; failures are informational.
 
 ## Ephemeral flow
@@ -101,7 +101,7 @@ Profile name `N = "ovpn-od-" + task_id`. Use the host's session/thread identifie
 2. **Post-connect hook** — only on `connected`, as in BYO.
 3. **[DNS check](#dns-check)** — on `connected` and `already_connected`, per private host.
 4. **Run the user's command**, reusing the tunnel within the task.
-5. **Disconnect at task end.** `vpn_disconnect(profile_name=N)` (or the `profile_name` from the connect response); run `post_disconnect_cmd` on a fresh disconnect.
+5. **Disconnect at task end.** `vpn_disconnect(profile_name=N)` (or the `profile_name` from the connect response); run `post_disconnect_cmd` on a fresh disconnect. Here that also holds after `already_connected`, since `N` carries this session's own identifier — unless you are a [delegated agent](#no-safety-net).
 
 **Environment.** Keep settings files **task-agnostic**: add per-task values (target environment, AWS profile, region, vault namespace) from the project's AGENTS.md / CLAUDE.md / README inside the provisioning call — as arguments where the command takes them, `{ make vpn-config OUTPUT=/dev/stdout ENV=dev ; }` (GNU make exports command-line variables to recipes), else as a leading assignment, `{ AWS_PROFILE=acme-dev vault read -field=config secret/vpn ; }`. Never a leading `ENV=…`: like `BASH_ENV` it names a file shells run at startup, so Claude Code refuses it in worktree-isolated sessions. If a provisioner reads `ENV` only from its environment, ask the user to make it an argument.
 
@@ -121,7 +121,7 @@ python3 "<plugin-root>/servers/openvpn/src/openvpn_mcp/dnscheck.py" --connected 
 - Check a host learned mid-task (e.g. from a step that fetches a URL) as soon as it's known, before connecting to it. A run without a hostname only reports the resolver setup — it isn't a pass for any host.
 - **Exit 0 (OK)** → proceed.
 - **Exit 3 (WARN)** → proceed and relay the WARN line. Exception: a WARN saying `/etc/hosts pins it` is a FAIL for clients that follow cluster topology (MemoryDB, ElastiCache cluster mode, `redis-cli -c`, `RedisCluster`) — they connect to node names the pin doesn't cover.
-- **Exit 1 (FAIL)** → don't run the command. Show the user the output (what programs and systemd-resolved got, and the fix). The fix needs root — never run it. On the openvpn2 backend there is no fix to print: the name has to resolve to a private address through the host's own resolver, and a FAIL means it doesn't (wrong name, wrong environment, or a name only the private network's DNS knows) — or that the address is one this host reaches directly, outside the tunnel (it lies in the host's own network), which no setting on this host changes. Ask whether to keep the tunnel up while they apply it (then rerun the check) or disconnect. No `Fix` lines means the FAIL line names the cause (stale `/etc/hosts` pin, hostname, provisioned environment, pushed domains): act on that before asking the user.
+- **Exit 1 (FAIL)** → don't run the command. Show the user the output (what programs and systemd-resolved got, and the fix). The fix needs root — never run it. On the openvpn2 backend there is no fix to print: the name has to resolve to a private address through the host's own resolver, and a FAIL means it doesn't (wrong name, wrong environment, or a name only the private network's DNS knows) — or that the address is one this host reaches directly, outside the tunnel (it lies in the host's own network), which no setting on this host changes. Ask whether to keep the tunnel up while they apply it (then rerun the check) or disconnect; if you didn't open it (BYO step 6), say so in the question. No `Fix` lines means the FAIL line names the cause (stale `/etc/hosts` pin, hostname, provisioned environment, pushed domains): act on that before asking the user.
 - **Exit 2** → arguments rejected (never echoed back); pass one bare host, or the URL via `--url-stdin`, and rerun.
 
 Why (openvpn3): preflight step 3 can pass while programs never ask systemd-resolved (Tailscale, a VPN client or NetworkManager owns `/etc/resolv.conf`), so private names fail or come back `0.0.0.0` — and a client connecting to `0.0.0.0` reaches this machine, where a TLS client can hang with no DNS error. Don't pin `/etc/hosts` or patch the resolver in scripts on your own: each covers one name and goes stale. Offer them only as a stopgap the user chooses.
@@ -133,7 +133,7 @@ All tools return `{"status": ...}`; `status: "error"` is a hard failure — surf
 - `vpn_status()` — list active sessions; `backend` says which VPN client this host uses.
 - `vpn_connect(profile_name, overrides=None)` — BYO. Idempotent (`already_connected`). `overrides` layer on the `dns-scope=tunnel` baseline (caller wins); openvpn3 only. A `connected` result may carry `notes`.
 - `vpn_connect_ephemeral(ovpn_path, session_id, overrides=None)` — see [Ephemeral flow](#ephemeral-flow). Response includes the derived `profile_name`.
-- `vpn_disconnect(profile_name)` — required; the server won't disconnect arbitrary sessions. Idempotent (`not_connected`).
+- `vpn_disconnect(profile_name)` — closes that profile's tunnel, whoever opened it. Idempotent (`not_connected`).
 
 ## Failure modes
 
@@ -154,4 +154,6 @@ Mode, session-ID and provisioning failures: see [Preflight](#preflight) and [Eph
 
 ## No safety net
 
-Always call `vpn_disconnect` when the VPN-gated block ends. On openvpn3 nothing else will: the tunnel stays up until the user runs `openvpn3 session-manage --disconnect --config <profile_name>`. On openvpn2 a forgotten tunnel closes itself (60 min with next to no traffic, 12 h at most), or the user stops it with `sudo systemctl stop openvpn-on-demand-<profile_name>.service` — a backstop, not a reason to skip the disconnect.
+When the VPN-gated block ends, always call `vpn_disconnect` for a tunnel you opened (BYO: as in step 6; ephemeral: also after `already_connected`). On openvpn3 nothing else will: the tunnel stays up until the user runs `openvpn3 session-manage --disconnect --config <profile_name>`. On openvpn2 a forgotten tunnel closes itself (60 min with next to no traffic, 12 h at most), or the user stops it with `sudo systemctl stop openvpn-on-demand-<profile_name>.service` — a backstop, not a reason to skip the disconnect.
+
+**Delegated work.** Connect before handing it out, and disconnect (as above) only once it is all back. A delegated agent whose connects only ever returned `already_connected` leaves the tunnel up, in either mode: it shares the session's identifier, and others may be working through the same tunnel.
