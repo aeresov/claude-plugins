@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Where the plugins look for a project's `.claude/<plugin>.local.md`, against real git repositories.
 
-openvpn-on-demand and mysql-client each ship the script, because a plugin is installed on its own."""
+Each plugin that needs the script ships it, because a plugin is installed on its own."""
 
 import ast
 import os
@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COPIES = {
     "openvpn-on-demand": ROOT / "plugins/openvpn-on-demand/servers/openvpn/src/openvpn_mcp/find_settings.py",
     "mysql-client": ROOT / "plugins/mysql-client/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/find_settings.py",
+    "gitlab-client": ROOT / "plugins/gitlab-client/scripts/gitlab-client/src/gitlab_client/find_settings.py",
 }
 PLUGIN = "mysql-client"
 SCRIPT = COPIES[PLUGIN]
@@ -67,8 +68,8 @@ class FindSettingsTests(unittest.TestCase):
         folders = ", ".join(map(str, searched))
         self.assertEqual((result.returncode, result.stdout), (1, f"none: no .claude/{PLUGIN}.local.md in {folders}\nnew={new}\n"), result.stderr)
 
-    def test_both_copies_are_the_same_and_each_finds_its_own_file(self):
-        self.assertEqual(*(path.read_text() for path in COPIES.values()))
+    def test_the_copies_are_the_same_and_each_finds_its_own_file(self):
+        self.assertEqual(len({path.read_text() for path in COPIES.values()}), 1)
         top = self.repo()
         for plugin, script in COPIES.items():
             self.settings(top, plugin)

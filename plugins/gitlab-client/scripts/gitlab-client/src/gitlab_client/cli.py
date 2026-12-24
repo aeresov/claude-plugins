@@ -20,9 +20,10 @@ from typing import Any, TextIO
 
 from . import __version__, artifacts, diff, log
 from .errors import ConfigError, GlError, PolicyError
+from .find_settings import search
 from .http import Client, check_body_policy, check_write_policy, param_name, parse_params, path_query, project_fields, substitute_project
-from .project import Project, git_toplevel, resolve_project
-from .settings import Settings, load_settings, resolve_token
+from .project import Project, resolve_project
+from .settings import PROJECT_FILE, Settings, load_settings, resolve_token
 
 ClientFactory = Callable[[str, str], Client]
 Command = Callable[["Context", argparse.Namespace, TextIO], int]
@@ -45,9 +46,8 @@ class Context:
     @property
     def settings(self) -> Settings:
         if self._settings is None:
-            root = git_toplevel(self.cwd) or self.cwd  # the project-level settings file lives at the repo root
             self._settings = load_settings(
-                cwd=root,
+                cwd=self.project_folder(),
                 home=self.home,
                 env=self.env,
                 url_flag=getattr(self.args, "url", None),
@@ -55,6 +55,10 @@ class Context:
                 warn=self.warn,
             )
         return self._settings
+
+    def project_folder(self) -> Path:
+        """The folder of the project-level settings file; the current one if there is none."""
+        return next((folder for folder in search(self.cwd)[0] if (folder / PROJECT_FILE).is_file()), self.cwd)
 
     @property
     def client(self) -> Client:

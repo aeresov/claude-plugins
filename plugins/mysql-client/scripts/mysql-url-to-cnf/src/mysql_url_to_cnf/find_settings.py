@@ -18,9 +18,9 @@ Exit 1, none:   none: <where it looked>
                 new=<folder>                 a file here is found from every subfolder and worktree
 Exit 2:         it could not look; the reason is on stderr
 
-The file itself is not read. mysql-client and openvpn-on-demand ship the same copy, because each plugin is installed on
-its own; scripts/tests/test_find_settings.py compares and tests them. Runs under the host's `python3`: stdlib only, and
-nothing newer than 3.8.
+The file itself is not read. mysql-client, openvpn-on-demand and gitlab-client (whose `gl` imports `search`) ship the
+same copy, because each plugin is installed on its own; scripts/tests/test_find_settings.py compares and tests them. Runs
+under the host's `python3`: stdlib only, and nothing newer than 3.8.
 """
 
 from __future__ import annotations
@@ -59,6 +59,16 @@ def checkouts(cwd: Path) -> list[Path]:
     return [top, main] if first and main != top and toplevel(main) == main else [top]
 
 
+def search(cwd: Path) -> tuple[list[Path], Path]:
+    """The folders to look in, the first file wins, and the one where a new file is found from all of them."""
+    tops = checkouts(cwd)
+    folders = [cwd]
+    for top in tops:
+        here = top / cwd.relative_to(tops[0])
+        folders += [f for f in (here, *here.parents) if f not in folders and top in (f, *f.parents)]
+    return folders, (tops or [cwd])[-1]
+
+
 def ignored(folder: Path, name: str) -> str:
     code = git(folder, "check-ignore", "-q", "--", name)[0]
     if code == 1 and git(folder, "ls-files", "--error-unmatch", "--", name)[0] == 0:
@@ -71,17 +81,12 @@ def main(args: list[str]) -> int:
         print("usage: find_settings.py <plugin>", file=sys.stderr)
         return 2
     name = f".claude/{args[0]}.local.md"
-    cwd = Path.cwd()
-    tops = checkouts(cwd)
-    folders = [cwd]
-    for top in tops:
-        here = top / cwd.relative_to(tops[0])
-        folders += [f for f in (here, *here.parents) if f not in folders and top in (f, *f.parents)]
+    folders, new = search(Path.cwd())
     for folder in folders:
         if os.path.isfile(folder / name):
             print(f"project={folder}\nsettings={folder / name}\nignored={ignored(folder, name)}")
             return 0
-    print(f"none: no {name} in {', '.join(map(str, folders))}\nnew={(tops or [cwd])[-1]}")
+    print(f"none: no {name} in {', '.join(map(str, folders))}\nnew={new}")
     return 1
 
 

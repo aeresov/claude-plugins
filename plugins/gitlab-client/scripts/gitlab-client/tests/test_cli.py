@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import json
+import os
+import subprocess
+import urllib.parse
 
 import pytest
 
@@ -177,15 +180,78 @@ def test_project_command(run_gl, opener):
     assert json.loads(out) == {"id": 42, "path_with_namespace": "group/proj", "default_branch": "main", "web_url": "https://gitlab.example.com/group/proj", "resolved_from": "flag"}
 
 
-def test_project_file_is_read_from_cwd_without_git(run_gl, opener, tmp_path, monkeypatch):
-    # No git on the host (bare Amazon Linux 2023): there is no repo root to find, so the project file is read from cwd.
-    monkeypatch.setattr("gitlab_client.cli.git_toplevel", lambda cwd, *a, **k: None)
-    (tmp_path / ".claude").mkdir()
-    (tmp_path / ".claude" / "gitlab-client.local.md").write_text("---\nproject: group/proj\n---\n")
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    """A clone whose origin is `mirror/proj`, a folder in it, and a git worktree of it: (main, worktree)."""
+    for name in [n for n in os.environ if n.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.setenv(name, os.devnull)
+    main, tree = tmp_path / "main", tmp_path / "tree"
+    (main / "svc").mkdir(parents=True)
+    (main / "svc" / "f").write_text("x")
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=main, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("remote", "add", "origin", "git@gitlab.example.com:mirror/proj.git")
+    git("add", ".")
+    git("commit", "-q", "-m", "i")
+    git("worktree", "add", "-q", str(tree), "-b", "topic")
+    return main, tree
+
+
+def pin(folder, project):
+    (folder / ".claude").mkdir(exist_ok=True)
+    (folder / ".claude" / "gitlab-client.local.md").write_text(f"---\nproject: {project}\n---\n")
+
+
+def project_asked_for(run_gl, opener, cwd, home=None):
     opener.add(200, PROJECT_JSON)
-    code, out, _ = run_gl("project", cwd=tmp_path)
-    assert code == 0
-    assert json.loads(out)["resolved_from"] == "settings" and json.loads(out)["path_with_namespace"] == "group/proj"
+    code, out, err = run_gl("project", cwd=cwd, home=home)
+    assert (code, err) == (0, "")
+    return urllib.parse.unquote(opener.last.full_url.rpartition("/")[2]), json.loads(out)["resolved_from"]
+
+
+def test_a_worktree_uses_the_project_pinned_in_the_main_checkout(run_gl, opener, checkout):
+    # The file is gitignored, so git doesn't copy it into a worktree. Up to 0.4.0 `gl` then used the remote there, which
+    # is another project whenever the pin was needed at all: reads showed that one, and writes went to it.
+    main, tree = checkout
+    assert project_asked_for(run_gl, opener, tree) == ("mirror/proj", "remote:origin")
+    pin(main, "group/proj")
+    assert project_asked_for(run_gl, opener, main) == ("group/proj", "settings")
+    assert project_asked_for(run_gl, opener, tree) == ("group/proj", "settings")
+    assert project_asked_for(run_gl, opener, tree / "svc") == ("group/proj", "settings")
+
+
+def test_the_nearest_project_file_wins(run_gl, opener, checkout):
+    main, tree = checkout
+    pin(main, "group/proj")
+    pin(main / "svc", "group/svc")
+    assert project_asked_for(run_gl, opener, main / "svc") == ("group/svc", "settings")
+    assert project_asked_for(run_gl, opener, tree / "svc") == ("group/svc", "settings")
+    pin(tree, "fork/proj")
+    assert project_asked_for(run_gl, opener, tree / "svc") == ("fork/proj", "settings")
+
+
+def test_the_user_file_is_not_a_project_file(run_gl, opener, checkout):
+    # Both have the same name, so with a home folder under git (dotfiles) the user file sits where a project's would.
+    main, _ = checkout
+    (main / ".claude").mkdir()
+    (main / ".claude" / "gitlab-client.local.md").write_text("---\nurl: https://gitlab.example.com\ntoken_cmd: echo tok\n---\n")
+    assert project_asked_for(run_gl, opener, main / "svc", home=main) == ("mirror/proj", "remote:origin")
+    assert project_asked_for(run_gl, opener, main, home=main) == ("mirror/proj", "remote:origin")
+
+
+def test_project_file_is_read_from_cwd_without_git(run_gl, opener, checkout, monkeypatch, tmp_path):
+    # No git on the host (bare Amazon Linux 2023): there is no repository to search, so only the current folder counts.
+    main, _ = checkout
+    pin(main, "group/proj")
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
+    assert project_asked_for(run_gl, opener, main) == ("group/proj", "settings")
+    code, _, err = run_gl("project", cwd=main / "svc")
+    assert code == 2 and "git isn't installed" in err
 
 
 def test_version_warns_on_non_15(run_gl, opener):

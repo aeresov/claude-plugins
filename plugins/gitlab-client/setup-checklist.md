@@ -2,7 +2,7 @@
 
 Read by `gitlab-client-setup` and `gitlab-client-doctor`. Single source of truth for the 8 checks and their remediation text — `doctor` reports all of them, `setup` runs the static ones it owns (1, 2, 3, 8) and writes the settings files. Lives at the plugin root (not under `commands/`) so it isn't itself a slash command.
 
-Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run the user's `token_cmd` (inside `gl`) and call the GitLab API. `gl` is `<plugin-root>/scripts/gl`; run every check from the project root. None needs `sudo`. Statuses: `PASS`, `WARN` (works, but say why), `FAIL`, `SKIP` (a prerequisite failed), `n/a` (doesn't apply).
+Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run the user's `token_cmd` (inside `gl`) and call the GitLab API. `gl` is `<plugin-root>/scripts/gl`; run every check from the project (a subfolder or a git worktree will do; without git, only its top folder). None needs `sudo`. Statuses: `PASS`, `WARN` (works, but say why), `FAIL`, `SKIP` (a prerequisite failed), `n/a` (doesn't apply).
 
 ## Checks
 
@@ -21,12 +21,13 @@ Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run
 
 ### 3. Settings valid (only if 2 passed; `n/a` when env-only)
 
-- **Never read or `cat` the settings files** — a hand-written `token_cmd` may contain the token itself, and whatever you read lands in the transcript. For each file that exists (`~/.claude/gitlab-client.local.md`, then `.claude/gitlab-client.local.md`), run this one line, which prints key names and never a value:
+- Find the project file: `python3 "<plugin-root>/scripts/gitlab-client/src/gitlab_client/find_settings.py" gitlab-client`. It looks where `gl` does: in the current folder and its parents up to the repository's top, then in the repository's main checkout if this is a git worktree. `settings=` names the file, and check 8 is about the same one; `<project>` is the folder it prints as `project=`. On `none:` there is no project file, which is fine: it is optional. The same goes when it names `~/.claude/gitlab-client.local.md`: that is the user file, in a home folder that is a repository itself.
+- **Never read or `cat` the settings files** — a hand-written `token_cmd` may contain the token itself, and whatever you read lands in the transcript. For each file that exists (`~/.claude/gitlab-client.local.md`, then the project file), run this one line, which prints key names and never a value:
   - `grep -noE '^(---[[:space:]]*$|url: *["'"'"']?https?://|[A-Za-z_]+:)' FILE; grep -nE '^token_cmd:[[:space:]]*$' FILE`
   - Only the keys between the `---` on line 1 and the next `---` count: `gl` ignores the Markdown body, so free-form notes there must not fail the check. Without `---` on line 1, `gl` reads nothing from the file: every key is missing.
   - `url:` followed by `http://` or `https://` → url present. `token_cmd:` listed once → token_cmd present; listed a second time, as the last line, → it is empty. (`gl` reads the values itself, with its own parser.)
 - PASS if `url` and `token_cmd` are each present in the **user** file (a project file's copies don't count — `gl` ignores them) and every key name is one of `url:`, `token_cmd:`, `project:`.
-- WARN if the project file sets `url:` or `token_cmd:` → "`.claude/gitlab-client.local.md` sets `<key>`, which `gl` ignores in a project file: only `project:` is read there, so a checkout can't redirect your token or run its own command. Remove it. For a repo on a second instance, export `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN` instead."
+- WARN if the project file sets `url:` or `token_cmd:` → "`<project>/.claude/gitlab-client.local.md` sets `<key>`, which `gl` ignores in a project file: only `project:` is read there, so a checkout can't redirect your token or run its own command. Remove it. For a repo on a second instance, export `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN` instead."
 - FAIL → "`~/.claude/gitlab-client.local.md` needs `url: https://…` and `token_cmd: <command printing the token>` in its frontmatter. Re-run `gitlab-client-setup`, or see `skills/gitlab-client/references/local-settings.md`." (For an unknown key: "unknown key `<k>` in a gitlab-client settings file — only `url`, `token_cmd`, `project` are read.")
 
 ### 4. `token_cmd` resolves (live; only if 3 passed or is `n/a`)
@@ -64,8 +65,9 @@ Checks 1–3 and 8 are static and read-only. Checks 4–7 are **live**: they run
   - "…not found or not visible" → FAIL → "The remote's path doesn't match a project this token can see. Either the project path differs from the git remote (set `project: group/name` in `.claude/gitlab-client.local.md` — `gitlab-client-setup` can write it) or the token's user isn't a member."
 - Exit 1 → FAIL with `gl`'s stderr (an API error other than 404; see check 5's causes).
 
-### 8. `.gitignore` covers the project settings file (only if `.claude/gitlab-client.local.md` exists)
+### 8. `.gitignore` covers the project settings file
 
-- Check the project's `.gitignore` for `.claude/*.local.md` (or an exact `.claude/gitlab-client.local.md` entry).
-- PASS if covered; `n/a` if there is no project-level file.
-- FAIL → "Add `.claude/*.local.md` to `.gitignore` — the settings file can name secret-store paths and shouldn't be committed."
+- Use the `ignored=` line of check 3's first command, `python3 "<plugin-root>/scripts/gitlab-client/src/gitlab_client/find_settings.py" gitlab-client` (run it here if check 3 was `n/a` or skipped): git's own answer for the file it found. `n/a` if there is no project file.
+- PASS on `yes`: any pattern that reaches the file counts. On `unknown` (no git repository, or git didn't run), PASS if `<project>/.gitignore` has `.claude/*.local.md` or `.claude/gitlab-client.local.md`.
+- FAIL on `no`, or on `unknown` without either line → "Add `.claude/*.local.md` to `<project>/.gitignore` — the settings file is yours alone and shouldn't be committed. The same line in a `.gitignore` further up doesn't cover it: git applies it only to the folder that `.gitignore` is in." If the line is already there, a later `!` line re-includes the file; say so instead.
+- FAIL on `tracked` → "git tracks the settings file, so it gets committed, whatever `.gitignore` says. Stop tracking it: in `<project>`, `git rm --cached .claude/gitlab-client.local.md` (the file stays on disk), then commit. And add `.claude/*.local.md` to `<project>/.gitignore` if it isn't there."

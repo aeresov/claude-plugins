@@ -44,7 +44,7 @@ Two Markdown-with-frontmatter files, three keys total. Never shown to the assist
 | `project` | project file only | `group/subgroup/name` — pins the project when the git remote doesn't map |
 
 - **User:** `~/.claude/gitlab-client.local.md` — written by `gitlab-client-setup` (`/gitlab-client:setup` in Claude Code); required.
-- **Project:** `<repo>/.claude/gitlab-client.local.md` — optional. Must be gitignored; `setup` adds `.claude/*.local.md` to `.gitignore` when it writes one.
+- **Project:** `<repo>/.claude/gitlab-client.local.md` — optional. `gl` finds it from every subfolder and from the repository's git worktrees; a file nearer to where you work wins, so a worktree or a folder of a monorepo can have its own. Must be gitignored; `setup` adds `.claude/*.local.md` to `.gitignore` when it writes one.
 
 Minimum user file:
 
@@ -102,7 +102,7 @@ Every subcommand takes `--url` (same instance only), `--project`, `--remote`, `-
 - **Artifact and trace downloads 302** to pre-signed object-storage URLs; `gl` strips the token before following the redirect. Replicating the download with plain curl would re-send the token to the storage host — don't.
 - **"references are written for GitLab 15.x" warning** from `gl version`: the plugin still works, but the reference docs may be slightly off — expect the occasional 404 on routes that moved. The quieter **"predates some 15.x endpoints" note** means you're on an early 15.x (e.g. 15.2): `gl diff` uses `/changes` instead of `/diffs`, `/personal_access_tokens/self` (15.5) isn't there, and `detailed_merge_status` (15.6) is `null` — read `merge_status`.
 - **Cache.** Logs and artifact archives land in `~/.cache/gitlab-client/<host>/` (respects `XDG_CACHE_HOME`). Safe to delete at any time; `gl` re-downloads on demand. If `gl` says it can't write there (a sandboxed session often allows the network but not `~/.cache`), allow writes to it or set `XDG_CACHE_HOME` to a writable directory.
-- **Without git** (bare Amazon Linux 2023), `gl` can't read the `origin` remote or find the repo root: it reads `.claude/gitlab-client.local.md` from the current directory. Pin `project:` there and run from the project root, pass `--project`, or `sudo dnf install git`.
+- **Without git** (bare Amazon Linux 2023), `gl` can't read the `origin` remote or search the repository: it reads `.claude/gitlab-client.local.md` from the current directory. Pin `project:` there and run from the project root, pass `--project`, or `sudo dnf install git`.
 
 ## License
 

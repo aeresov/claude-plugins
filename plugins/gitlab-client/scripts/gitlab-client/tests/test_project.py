@@ -7,7 +7,6 @@ from gitlab_client.errors import ConfigError, HttpError
 from gitlab_client.project import (
     Project,
     git_remote_url,
-    git_toplevel,
     parse_project_ref,
     parse_remote_url,
     resolve_project,
@@ -50,12 +49,10 @@ def test_parse_project_ref():
     assert parse_project_ref("https://other.host/group/proj", base) == "group/proj"
 
 
-def git_run(remote_url, toplevel="/repo"):
+def git_run(remote_url):
     def run(cmd, **kwargs):
         if cmd[:3] == ["git", "remote", "get-url"]:
             return subprocess.CompletedProcess(cmd, 0, remote_url + "\n", "")
-        if cmd[:2] == ["git", "rev-parse"]:
-            return subprocess.CompletedProcess(cmd, 0, toplevel + "\n", "")
         return subprocess.CompletedProcess(cmd, 128, "", "fatal: not a git repository")
 
     return run
@@ -68,9 +65,7 @@ def no_git(cmd, **kwargs):
 def test_git_helpers(tmp_path):
     assert git_remote_url(tmp_path, "origin", run=git_run("git@h:g/p.git")) == "git@h:g/p.git"
     assert git_remote_url(tmp_path, "origin", run=git_run("")) is None
-    assert str(git_toplevel(tmp_path, run=git_run("x", "/work/repo"))) == "/work/repo"
-
-    assert git_remote_url(tmp_path, run=no_git) is None and git_toplevel(tmp_path, run=no_git) is None
+    assert git_remote_url(tmp_path, run=no_git) is None
 
 
 PROJECT_JSON = {"id": 42, "path_with_namespace": "group/proj", "default_branch": "main", "web_url": "https://gitlab.example.com/group/proj"}
