@@ -4,6 +4,10 @@ where it doesn't affect the assertion."""
 
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from _fakes import FakeConfig, FakeConfigManager, FakeSession, FakeSessionManager, Wrapped, fake_status
 
 
@@ -21,6 +25,114 @@ def test_no_config_returns_error(server, patch_lookups):
     result = server._start_session("missing", overrides=None)
     assert isinstance(result, server.VpnError)
     assert "No openvpn3 config named" in result.message
+
+
+def _same_name() -> list[FakeConfig]:
+    """What importing a profile under a name already taken leaves behind: openvpn3 keeps them all, in no useful order."""
+    return [
+        FakeConfig(path="/c/old", properties={"import_timestamp": 1_700_000_000, "last_used_timestamp": 1_700_000_500}),
+        FakeConfig(path="/c/new", properties={"import_timestamp": 1_800_000_000, "last_used_timestamp": 0}),
+        FakeConfig(path="/c/middle", properties={"import_timestamp": 1_750_000_000, "last_used_timestamp": 0}),
+    ]
+
+
+@pytest.fixture
+def tokyo_time(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_a_name_several_profiles_share_is_refused(server, wire_managers, count):
+    configs = _same_name()[:count]
+    _, sessions = wire_managers(config_mgr=FakeConfigManager(configs_by_name={"demo": configs}))
+
+    result = server.vpn_connect("demo", {"log-level": 4})
+
+    assert isinstance(result, server.VpnError)
+    assert result.profile_name == "demo"
+    assert f"{count} openvpn3 profiles are named 'demo'" in result.message
+    # None was used: no tunnel, and no override written into a profile that may be the wrong one.
+    assert sessions.new_tunnel_calls == []
+    assert not any(c.overrides_set for c in configs)
+    assert "session-manage" not in result.message  # none is up
+
+
+def test_the_refusal_tells_the_profiles_apart_and_how_to_keep_one(server, wire_managers, tokyo_time):
+    wire_managers(config_mgr=FakeConfigManager(configs_by_name={"demo": _same_name()}))
+
+    message = server.vpn_connect("demo").message
+
+    # Newest first, whatever order the lookup gave, and in local time like `openvpn3 configs-list`.
+    new = "/c/new (imported 2027-01-15 17:00:00, never used)"
+    middle = "/c/middle (imported 2025-06-16 00:06:40, never used)"
+    old = "/c/old (imported 2023-11-15 07:13:20, last used 2023-11-15 07:21:40)"
+    assert f"{new}; {middle}; {old}" in message
+    assert "openvpn3 config-dump --path <path> | grep '^remote '" in message
+    assert "openvpn3 config-remove --path" in message
+    assert "openvpn3 config-manage --path" in message and "--rename" in message
+
+
+def test_the_refusal_lists_a_profile_whose_details_are_unreadable(server, wire_managers):
+    configs = [FakeConfig(path="/c/1"), FakeConfig(path="/c/2", properties={"import_timestamp": 1_800_000_000, "last_used_timestamp": 0})]
+    wire_managers(config_mgr=FakeConfigManager(configs_by_name={"demo": configs}))
+    message = server.vpn_connect("demo").message
+    assert "/c/2 (imported " in message and "/c/1 (import date unknown)" in message
+
+
+def test_a_running_session_does_not_hide_that_its_name_is_shared(server, wire_managers):
+    # The session may belong to either profile, so `already_connected` could send the next command into the wrong network.
+    session = FakeSession(path="/s/1", properties={"config_name": "demo", "config_path": "/c/old"})
+    wire_managers(
+        config_mgr=FakeConfigManager(configs_by_name={"demo": _same_name()}),
+        session_mgr=FakeSessionManager(sessions_by_name={"demo": [session]}),
+    )
+    result = server.vpn_connect("demo")
+    assert isinstance(result, server.VpnError)
+    assert "3 openvpn3 profiles are named 'demo'" in result.message
+    # Removing a profile leaves its session running, so the user has to know which one is in use and how to end it.
+    assert "last used 2023" in result.message and "in use by a running session" in result.message.partition("/c/old")[2]
+    assert "in use" not in result.message.partition("/c/old")[0]
+    assert "openvpn3 session-manage --disconnect --path /s/1" in result.message
+    assert session.disconnect_calls == 0
+
+
+def _connect_with_session_on(server, wire_managers, *config_paths, configs=1):
+    """`demo` is the profile /c/new; sessions of that name are up, each started from one of `config_paths`."""
+    sessions = [FakeSession(path=f"/s/{i}", properties={"config_name": "demo"} | ({"config_path": p} if p else {})) for i, p in enumerate(config_paths)]
+    _, manager = wire_managers(
+        config_mgr=FakeConfigManager(configs_by_name={"demo": [FakeConfig(path="/c/new")][:configs]}),
+        session_mgr=FakeSessionManager(sessions_by_name={"demo": sessions}),
+    )
+    result = server.vpn_connect("demo")
+    assert manager.new_tunnel_calls == [] and not any(s.disconnect_calls for s in sessions)
+    return result
+
+
+def test_a_session_left_from_a_removed_profile_is_not_vouched_for(server, wire_managers):
+    # openvpn3 doesn't end a session when its profile is removed or renamed, and the session keeps the old name.
+    result = _connect_with_session_on(server, wire_managers, "/c/old")
+    assert isinstance(result, server.VpnError)
+    assert "another profile" in result.message and "/c/old" in result.message
+    assert "openvpn3 session-manage --disconnect --path /s/0" in result.message
+
+
+def test_a_second_session_left_from_a_removed_profile_is_reported_too(server, wire_managers):
+    result = _connect_with_session_on(server, wire_managers, "/c/new", "/c/old")
+    assert isinstance(result, server.VpnError)
+    assert "--path /s/1" in result.message
+
+
+@pytest.mark.parametrize(
+    ("config_path", "configs"),
+    [("/c/new", 1), (None, 1), ("/c/gone", 0)],
+    ids=["same profile", "openvpn3 doesn't say", "single-use profile, gone once its tunnel started"],
+)
+def test_a_session_of_the_profile_itself_is_already_connected(server, wire_managers, config_path, configs):
+    assert _connect_with_session_on(server, wire_managers, config_path, configs=configs).status == "already_connected"
 
 
 def test_baseline_dns_scope_applied_when_no_overrides(server, patch_lookups, no_sleep, wire_managers):

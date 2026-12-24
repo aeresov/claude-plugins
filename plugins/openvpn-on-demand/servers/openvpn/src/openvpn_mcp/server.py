@@ -270,6 +270,58 @@ def _configs_for(profile: str) -> list:
     return _lookup(_get_config_mgr(), profile)
 
 
+def _when(cfg: Any, prop: str) -> str | None:
+    """A timestamp property of a profile, written the way `openvpn3 configs-list` does. None: never, or unreadable."""
+    with suppress(*_DBUS_ERRORS, ValueError, TypeError, OverflowError):
+        if stamp := int(cfg.GetProperty(prop)):
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+    return None
+
+
+def _shared_name(profile_name: str, configs: list) -> VpnError:
+    """openvpn3 lets several profiles carry one name: importing a new version keeps the old one. The lookup returns them
+    sorted by a random ID, so taking the first picked a VPN by chance. `openvpn3 session-start` refuses here too."""
+    in_use: dict[str, str] = {}  # profile path -> path of the session started from it
+    with suppress(*_DBUS_ERRORS):
+        in_use = {str(sess.GetProperty("config_path")): sess.GetPath() for sess in _sessions_for(profile_name)}
+    listed = []
+    for cfg in configs:
+        about = "import date unknown"
+        if imported := _when(cfg, "import_timestamp"):
+            used = _when(cfg, "last_used_timestamp")
+            about = f"imported {imported}, {f'last used {used}' if used else 'never used'}"
+        if cfg.GetPath() in in_use:
+            about += ", in use by a running session"
+        listed.append((imported or "", f"{cfg.GetPath()} ({about})"))
+    listed.sort(reverse=True)  # the date sorts as text; the newest import is usually the one that is wanted
+    return VpnError(
+        profile_name=profile_name,
+        message=f"{len(configs)} openvpn3 profiles are named {profile_name!r}, so it isn't clear which VPN is meant and none was used: "
+        f"{'; '.join(text for _, text in listed)}. `openvpn3 config-dump --path <path> | grep '^remote '` shows where one leads. "
+        "Then remove the one you don't need with `openvpn3 config-remove --path <path>`, or give it another name with "
+        "`openvpn3 config-manage --path <path> --rename <new-name>`."
+        + "".join(f" A session keeps running when its profile is removed or renamed; to end it: `{_disconnect_path(path)}`." for path in in_use.values()),
+    )
+
+
+def _disconnect_path(session_path: str) -> str:
+    return f"openvpn3 session-manage --disconnect --path {session_path}"
+
+
+def _session_of_another_profile(profile_name: str, cfg: Any) -> VpnError | None:
+    """A session outlives its profile and keeps the name, so after a profile was replaced the name alone doesn't prove
+    that the tunnel leads where the profile does. None also when openvpn3 doesn't say which profile a session uses."""
+    for sess in _sessions_for(profile_name):
+        with suppress(*_DBUS_ERRORS):
+            if (used := str(sess.GetProperty("config_path"))) != str(cfg.GetPath()):
+                return VpnError(
+                    profile_name=profile_name,
+                    message=f"A session named {profile_name!r} is up, but it was started from another profile ({used}), since removed or renamed, "
+                    f"so it may lead to a different VPN. End it with `{_disconnect_path(sess.GetPath())}`, then retry.",
+                )
+    return None
+
+
 def _dbus_failure(profile_name: str | None, exc: BaseException) -> VpnError:
     return VpnError(profile_name=profile_name, message=f"D-Bus error: {_dbus_error_msg(exc)}")
 
@@ -491,9 +543,14 @@ _VPN_CONNECT_EPHEMERAL_DESCRIPTION = (
 
 def _start_session(profile_name: str, overrides: dict[str, Any] | None) -> VpnConnectedOk | VpnAlreadyConnected | VpnError:
     try:
-        if (found := _existing_session(profile_name)) is not None:
-            return found
         configs = _configs_for(profile_name)
+        if len(configs) > 1:
+            # Also when a session is up: it may belong to the other profile, and `already_connected` would vouch for it.
+            return _shared_name(profile_name, configs)
+        if (found := _existing_session(profile_name)) is not None:
+            # No profile at all is normal: a single-use one is gone once its tunnel has started.
+            other = _session_of_another_profile(profile_name, configs[0]) if configs and isinstance(found, VpnAlreadyConnected) else None
+            return other or found
     except _DBUS_ERRORS as exc:
         return _dbus_failure(profile_name, exc)
     if not configs:
@@ -556,7 +613,7 @@ def vpn_connect(
 ) -> VpnConnectResult:
     """Start a VPN session for a BYO profile (openvpn3: an imported config; openvpn2: /etc/openvpn/client/<name>.conf).
     Idempotent — `already_connected` only if the existing session is up; one that isn't is reported as an error, not torn
-    down. For provisioned-each-turn profiles use `vpn_connect_ephemeral`."""
+    down. A name that several openvpn3 profiles share is an error too. For provisioned-each-turn profiles use `vpn_connect_ephemeral`."""
     try:
         backend = _backend()
     except NoBackend as exc:

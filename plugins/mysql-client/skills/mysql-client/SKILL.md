@@ -16,7 +16,15 @@ The default stance is **read-only investigation**. Schema changes, migrations, a
 
 ## Connection discovery
 
-Before asking the user how to connect, check `.claude/mysql-client.local.md` in the project root. Its YAML frontmatter has one field, `connection_cmd` — a command whose stdout is a `mysql://` (or `mariadb://`) URL. The skill runs it, converts the URL to an option file with the bundled converter, and uses `mysql --defaults-file=<tmp>` for every call this turn. File format and `connection_cmd` examples: [`references/local-settings.md`](references/local-settings.md).
+Before asking the user how to connect, look for `.claude/mysql-client.local.md`. `test -f .claude/mysql-client.local.md`: if it is there, `<project>` below is the current folder. If not, `test -d .git`: succeeds at the top of a main checkout, where there is nowhere else to look, so there is no file. Otherwise you may be in a subfolder or in a git worktree, which doesn't get gitignored files. Look further, once:
+
+```bash
+python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/find_settings.py" mysql-client
+```
+
+It searches the parent folders up to the repository's top, then the repository's main checkout. It prints `project=` (that is `<project>`) and `settings=` (the file to use; say in one line which one it is), or `none:`. If it prints neither, it couldn't look: say why, don't take that for "no file".
+
+The file's YAML frontmatter has one field, `connection_cmd` — a command whose stdout is a `mysql://` (or `mariadb://`) URL. The skill runs it, converts the URL to an option file with the bundled converter, and uses `mysql --defaults-file=<tmp>` for every call this turn. File format and `connection_cmd` examples: [`references/local-settings.md`](references/local-settings.md).
 
 The converter ships at `<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py`. It's pure stdlib — run it with plain `python3`, no venv.
 
@@ -30,11 +38,12 @@ Flow when the file is present:
    cnf=$(mktemp "$d/client.XXXXXXXX.cnf") || exit 1
    err="${cnf%.cnf}.err"
    set -o pipefail
-   if { <connection_cmd> 2>"$err" ; } | python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py" >"$cnf" 2>>"$err" && [ -s "$cnf" ]
+   if ( cd '<project>' >/dev/null && { <connection_cmd> ; } ) 2>"$err" | python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py" >"$cnf" 2>>"$err" && [ -s "$cnf" ]
    then rm -f "$err"; echo "cnf=$cnf"
    else cat "$err"; rm -f "$cnf" "$err"; false
    fi
    ```
+   `connection_cmd` runs in `<project>`, wherever you are: it was written for that folder, and files git ignores, such as `.env`, exist only there.
    `mktemp` creates a unique mode-600 file, so concurrent chats cannot overwrite each other's credentials. `$XDG_RUNTIME_DIR` is per-user, memory-backed and wiped at logout; `~/.cache` is the fallback. Retain the printed literal path for this turn: shell variables do not persist between calls. Reuse this file rather than provisioning again during the same turn.
    `connection_cmd`'s stdout (a URL with a password) and the converter's output (the INI) **must not** appear in your output. Never `cat` the `.cnf`. The captured stderr is safe to surface — neither `connection_cmd` nor the converter echoes the URL.
 3. **Non-zero exit** → the call has already printed the stderr and removed both files. Show it and **stop**. A non-URL from `connection_cmd` (recipe echo, an error line, empty output) makes the converter exit non-zero here — that's the intended guard. So does a TLS setting in the URL that it can't pass on; the message says what to change. Don't take the setting out to get connected: the connection could be weaker than the user asked for, so what replaces it is their decision.
@@ -45,7 +54,7 @@ Flow when the file is present:
    rm -f '<the literal cnf= path printed above>'
    ```
 
-If `.claude/mysql-client.local.md` is absent, either ask the user for a connection method (a login-path name, a `--defaults-file` path, or a full `mysql` command prefix — see [`references/connecting.md`](references/connecting.md)), or suggest `mysql-client-setup` to generate the settings file.
+If there is no `.claude/mysql-client.local.md`, either ask the user for a connection method (a login-path name, a `--defaults-file` path, or a full `mysql` command prefix — see [`references/connecting.md`](references/connecting.md)), or suggest `mysql-client-setup` to generate the settings file.
 
 ## Safety perimeter (non-negotiable)
 

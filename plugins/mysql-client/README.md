@@ -50,7 +50,7 @@ connection_cmd: make infra-mysql-url ENV=dev
 ---
 ~~~
 
-Add `.claude/*.local.md` to `.gitignore`.
+Add `.claude/*.local.md` to `.gitignore`. The file is also found from a subfolder of the repository and from its git worktrees, and `connection_cmd` always runs in the folder the file belongs to: [where the file is looked for](skills/mysql-client/references/local-settings.md#where-the-file-is-looked-for).
 
 TLS settings travel in the URL (`sslmode`, `ssl-ca`, `ssl-cert`, `ssl-key`, and the switches common database libraries use). One the converter can't pass on stops the connection instead of being dropped.
 
