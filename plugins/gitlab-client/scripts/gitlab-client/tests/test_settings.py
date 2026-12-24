@@ -77,12 +77,86 @@ def test_precedence_flag_env_project_user(tmp_path, capsys):
     load_settings(cwd=cwd, home=home, env={}, warn=warnings.append)
     assert len(warnings) == 1 and "unknown setting 'bogus'" in warnings[0] and capsys.readouterr().err == ""
 
-    s = load_settings(cwd=cwd, home=home, env={ENV_URL: "https://env.example/"})
+    s = load_settings(cwd=cwd, home=home, env={ENV_URL: "https://env.example/", ENV_TOKEN: "t"})
     assert s.url == "https://env.example"  # trailing slash stripped
     assert s.sources["url"] == "env"
 
-    s = load_settings(cwd=cwd, home=home, env={ENV_URL: "https://env.example"}, url_flag="https://flag.example", project_flag="a/b")
-    assert (s.url, s.project, s.sources["url"], s.sources["project"]) == ("https://flag.example", "a/b", "flag", "flag")
+    s = load_settings(cwd=cwd, home=home, env={ENV_URL: "https://env.example", ENV_TOKEN: "t"}, url_flag="https://env.example/gitlab", project_flag="a/b")
+    assert (s.url, s.project, s.sources["url"], s.sources["project"]) == ("https://env.example/gitlab", "a/b", "flag", "flag")
+
+
+USER_URL = "https://gitlab.example.com"
+
+
+def user_file(home: Path, url: str = USER_URL) -> None:
+    write(home / ".claude/gitlab-client.local.md", "---\n" + (f"url: {url}\n" if url else "") + "token_cmd: echo u\n---\n")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example",
+        "http://gitlab.example.com",  # in clear
+        "https://gitlab.example.com:8443",
+        "https://gitlab.example.com@evil.example",
+        "https://evil.example\\@gitlab.example.com",
+        "https://gitlab.example.com.evil.example",
+        "https://evil.example/https://gitlab.example.com",
+    ],
+)
+def test_the_token_goes_to_no_other_instance_than_its_own(tmp_path, url):
+    # One line in an MR comment or a job log can talk the assistant into `--url`: that must not hand over the token.
+    user_file(tmp_path)
+
+    def refused(match, url_flag=None, **env):
+        with pytest.raises(ConfigError) as e:
+            load_settings(cwd=tmp_path, home=tmp_path, env=env, url_flag=url_flag)
+        assert match in str(e.value) and url in str(e.value) and f"set both {ENV_URL} and {ENV_TOKEN}" in str(e.value)
+
+    refused(f"token_cmd's token is for {USER_URL}", url_flag=url)
+    refused(f"token_cmd's token is for {USER_URL}", **{ENV_URL: url})
+    refused(f"{ENV_TOKEN} is for {USER_URL}", url_flag=url, **{ENV_TOKEN: "t"})
+    refused(f"{ENV_TOKEN} is for https://second.example", url_flag=url, **{ENV_URL: "https://second.example", ENV_TOKEN: "t"})
+
+
+@pytest.mark.parametrize("url", ["https://gitlab.example.com/", "https://GitLab.Example.com", "https://gitlab.example.com:443", "https://gitlab.example.com/api/gitlab"])
+def test_the_same_instance_written_differently_is_fine(tmp_path, url):
+    user_file(tmp_path)
+    assert load_settings(cwd=tmp_path, home=tmp_path, env={}, url_flag=url).token_cmd == "echo u"
+    assert load_settings(cwd=tmp_path, home=tmp_path, env={ENV_URL: url}).token_cmd == "echo u"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "/api/v4/projects/1/merge_requests/5/merge#",
+        "/api/v4/projects/1/merge_requests/5/merge?x=",
+        "/api/v4/projects/1/packages/maven/x",  # takes any path behind it, and uploads
+        "/%61pi/v4/projects/1/packages/maven/x",
+        "/api//v4/x",
+        "/api/./v4/x",
+        "/api/v4",
+        "?",
+        "#",
+    ],
+)
+def test_a_url_that_would_pick_the_api_call_is_refused(tmp_path, tail):
+    # The write policy sees only the path gl was given, not what the url puts in front of it.
+    user_file(tmp_path)
+    with pytest.raises(ConfigError, match="must be the address of GitLab itself"):
+        load_settings(cwd=tmp_path, home=tmp_path, env={}, url_flag=USER_URL + tail)
+    with pytest.raises(ConfigError, match="must be the address of GitLab itself"):
+        load_settings(cwd=tmp_path, home=tmp_path, env={ENV_URL: USER_URL + tail})
+
+
+def test_a_token_without_an_instance_of_its_own(tmp_path):
+    # No url in the user file: the one in the environment is the user's too, one on the command line may not be.
+    user_file(tmp_path, url="")
+    assert load_settings(cwd=tmp_path, home=tmp_path, env={ENV_URL: "https://env.example"}).url == "https://env.example"
+    with pytest.raises(ConfigError, match=f"set {ENV_URL}"):
+        load_settings(cwd=tmp_path, home=tmp_path, env={}, url_flag="https://evil.example")
+    with pytest.raises(ConfigError, match=f"set {ENV_URL}"):
+        load_settings(cwd=tmp_path, home=tmp_path / "nohome", env={ENV_TOKEN: "t"}, url_flag="https://evil.example")
 
 
 def test_env_token_bypasses_token_cmd(tmp_path):

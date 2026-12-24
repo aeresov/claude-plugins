@@ -15,7 +15,9 @@ Two Markdown-with-frontmatter files; only three keys exist:
 - **User:** `~/.claude/gitlab-client.local.md` — written by `gitlab-client-setup`; required. Claude Code and Codex share it.
 - **Project:** `<repo>/.claude/gitlab-client.local.md` — optional, gitignored.
 
-Precedence, highest first: CLI flags (`--url`, `--project`) → environment (`GITLAB_CLIENT_URL`, `GITLAB_CLIENT_TOKEN`; when the token env var is set, `token_cmd` is not run) → project file → user file. Unknown keys warn on stderr and are ignored. A project file may only set `project`: `gl` ignores `url` and `token_cmd` there, with a warning, so a checkout can't redirect the user's token or run its own command. For a second instance, use the two environment variables. Edits apply on the next `gl` call — nothing to restart.
+Precedence, highest first: CLI flags (`--url`, `--project`) → environment (`GITLAB_CLIENT_URL`, `GITLAB_CLIENT_TOKEN`; when the token env var is set, `token_cmd` is not run) → project file → user file. Unknown keys warn on stderr and are ignored. A project file may only set `project`: `gl` ignores `url` and `token_cmd` there, with a warning, so a checkout can't redirect the user's token or run its own command. For a second instance, set the two environment variables together. Edits apply on the next `gl` call — nothing to restart.
+
+**A token goes only to its own instance.** `token_cmd` belongs to the `url` in the user file, `GITLAB_CLIENT_TOKEN` to `GITLAB_CLIENT_URL` (or to the user file's `url` when that isn't set). When `--url` or `GITLAB_CLIENT_URL` names another scheme, host or port, `gl` exits 2 before it runs `token_cmd` or contacts anyone. So a `--url` slipped into a comment or a job log can't collect the token, and setting `GITLAB_CLIENT_URL` alone doesn't send a second instance the first one's.
 
 ## Minimum user file
 

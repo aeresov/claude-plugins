@@ -7,18 +7,22 @@ stub opener (see tests/conftest.py).
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .errors import ConfigError, GlError, HttpError, PolicyError
+from .settings import signals_raise
 
 JSON_TIMEOUT = 30
 DOWNLOAD_TIMEOUT = 300
@@ -124,6 +128,22 @@ def _retry_after(headers: Any) -> float:
         return 1.0
 
 
+def _read_error_body(e: urllib.error.HTTPError) -> bytes:
+    try:
+        return e.fp.read() if e.fp is not None else b""
+    except (OSError, http.client.HTTPException):  # the status says enough
+        return b""
+
+
+# GitLab carries a write out before it answers, so repeating one whose answer is missing could post a comment twice.
+MAY_BE_DONE = "it may have gone through: check before you repeat it"
+
+
+def _cut_off(method: str, url: str, how_far: str = "") -> GlError:
+    advice = "run the command again" if method == "GET" else MAY_BE_DONE
+    return GlError(f"{method} {url}: the response was cut off{how_far}; {advice}")
+
+
 class Client:
     def __init__(self, base_url: str, token: str, *, opener: Any = None, sleep: Callable[[float], None] = time.sleep):
         self.base_url = base_url.rstrip("/")
@@ -179,15 +199,20 @@ class Client:
             try:
                 with self._opener.open(req, timeout=timeout) as resp:
                     hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    body, written = b"", 0
                     if stream_to is None:
-                        return Response(resp.status, hdrs, resp.read())
-                    written = 0
-                    while chunk := resp.read(CHUNK):
-                        stream_to.write(chunk)
-                        written += len(chunk)
-                    return Response(resp.status, hdrs, b"", bytes_written=written)
+                        body = resp.read()
+                    else:
+                        while chunk := resp.read(CHUNK):
+                            stream_to.write(chunk)
+                            written += len(chunk)
+                    # read(CHUNK) returns what there is when the connection closes early, and says nothing.
+                    expected, got = hdrs.get("content-length", ""), written or len(body)
+                    if expected.isdigit() and got < int(expected):
+                        raise _cut_off(method, url, f" after {got} of {expected} bytes")
+                    return Response(resp.status, hdrs, body, bytes_written=written)
             except urllib.error.HTTPError as e:
-                body = e.fp.read() if e.fp is not None else b""
+                body = _read_error_body(e)
                 if e.code == 429 and attempt == 1:
                     self._sleep(min(_retry_after(e.headers), MAX_RETRY_AFTER))
                     continue
@@ -195,9 +220,29 @@ class Client:
             except urllib.error.URLError as e:
                 reason = e.reason
                 raise GlError(f"{method} {url}: {type(reason).__name__}: {reason}") from None
-            except OSError as e:  # socket timeouts and friends raised directly
-                raise GlError(f"{method} {url}: {type(e).__name__}: {e}") from None
+            except http.client.IncompleteRead:
+                raise _cut_off(method, url) from None
+            except (OSError, http.client.HTTPException) as e:  # sent, but no answer: a timeout, a reset, a hang-up
+                never_sent = isinstance(e, http.client.InvalidURL)
+                advice = "" if method == "GET" or never_sent else f"; {MAY_BE_DONE}"
+                raise GlError(f"{method} {url}: {type(e).__name__}: {e}{advice}") from None
         raise AssertionError("unreachable")
+
+    def download(self, path: str, dest: Path, *, query: Mapping[str, Any] | None = None, check: Callable[[Path], None] = lambda p: None) -> int:
+        """GET into `dest`, through a temporary file next to it: `dest` appears, or changes, only once all of the
+        response is there and `check` had nothing against it, and two downloads at once never write to one file."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with signals_raise():
+            fd, name = tempfile.mkstemp(dir=dest.parent, prefix="gl-", suffix=".part")
+            tmp = Path(name)
+            try:
+                with open(fd, "wb") as fh:
+                    resp = self.request("GET", path, query=query, accept_json=False, stream_to=fh)
+                check(tmp)
+                tmp.replace(dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return resp.bytes_written
 
     def paginate(self, path: str, query: Mapping[str, Any] | None, *, max_items: int = 1000, warn: Callable[[str], None] = lambda m: None) -> list[Any]:
         """Follow pagination and return one concatenated list.

@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import io
+import signal
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 
@@ -97,6 +101,87 @@ def test_429_retries_once_with_retry_after(opener):
     with pytest.raises(HttpError, match="Retry later.*rate limited"):
         client.request("GET", "/projects")
     assert sleeps == [7.0, 30.0]
+
+
+HEAD = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+CUT_OFF = [HEAD + b"Content-Length: 45\r\n\r\nline 1\n", HEAD + b"Transfer-Encoding: chunked\r\n\r\n7\r\nline 1\n\r\n26\r\nlin"]
+
+
+@pytest.mark.parametrize("answer", CUT_OFF, ids=["length", "chunked"])
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_response_that_was_cut_off_is_an_error(raw_server, answer, streamed):
+    # http.client reports a short read only sometimes, and then not as an OSError.
+    client = Client(raw_server(answer), "tok")
+    with pytest.raises(GlError, match="cut off.*run the command again"):
+        client.request("GET", "/projects/1/jobs/2/trace", stream_to=io.BytesIO() if streamed else None)
+
+
+def test_a_complete_answer_with_a_length_is_not_cut_off(raw_server):
+    answer = HEAD + b"Content-Length: 7\r\n\r\nline 1\n"
+    client, sink = Client(raw_server(answer, answer), "tok"), io.BytesIO()
+    assert client.request("GET", "/x").body == b"line 1\n"
+    assert client.request("GET", "/x", stream_to=sink).bytes_written == 7 and sink.getvalue() == b"line 1\n"
+
+
+@pytest.mark.parametrize("sigs", [["SIGTERM"], ["SIGHUP"], ["SIGINT"], ["SIGTERM", "SIGHUP"]], ids="+".join)
+def test_a_download_that_is_stopped_leaves_nothing_behind(tmp_path, sigs):
+    # A client stops a command that takes too long. With a name of its own for each try, the pieces would pile up.
+    script = """if True:
+        import os, sys, pathlib, signal
+        from gitlab_client.http import Client
+
+        class Stopped(Client):
+            def request(self, method, path, *, stream_to, **kwargs):
+                stream_to.write(b"half")
+                assert len(list(pathlib.Path(sys.argv[1]).iterdir())) == 1
+                os.kill(os.getpid(), getattr(signal, sys.argv[2]))
+
+        unlink = pathlib.Path.unlink
+
+        def interrupted_unlink(self, **kwargs):  # systemd sends SIGHUP right behind SIGTERM
+            for name in sys.argv[3:]:
+                os.kill(os.getpid(), getattr(signal, name))
+            unlink(self, **kwargs)
+
+        pathlib.Path.unlink = interrupted_unlink
+
+        Stopped("https://gitlab.example.com", "tok").download("/x", pathlib.Path(sys.argv[1]) / "x.zip")
+    """
+
+    def not_ignored():  # as they are under nohup, or in a shell's background job
+        for name in sigs:
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+
+    done = subprocess.run([sys.executable, "-c", script, str(tmp_path), *sigs], capture_output=True, text=True, timeout=30, preexec_fn=not_ignored)
+    assert done.returncode != 0 and "AssertionError" not in done.stderr, done.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_write_whose_answer_was_cut_off_is_not_to_be_repeated_blindly(raw_server):
+    client = Client(raw_server(CUT_OFF[0]), "tok")
+    with pytest.raises(GlError, match="cut off.*may have gone through") as e:
+        client.request("POST", "/projects/1/merge_requests/2/notes", json_body={"body": "x"})
+    assert "run the command again" not in str(e.value)
+
+
+def test_a_write_that_got_no_answer_is_not_to_be_repeated_blindly(raw_server):
+    with pytest.raises(GlError, match="RemoteDisconnected.*may have gone through"):
+        Client(raw_server(b""), "tok").request("POST", "/projects/1/pipeline", json_body={"ref": "main"})
+    for never_sent_or_harmless in (("GET", "/user"), ("POST", "/a b")):
+        with pytest.raises(GlError) as e:
+            Client(raw_server(b""), "tok").request(*never_sent_or_harmless)
+        assert "gone through" not in str(e.value)
+
+
+def test_an_error_whose_body_was_cut_off_still_names_the_status(raw_server):
+    client = Client(raw_server(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 45\r\n\r\n<html>"), "tok")
+    with pytest.raises(HttpError, match="HTTP 502"):
+        client.request("GET", "/user")
+
+
+def test_an_answer_that_is_not_http_is_glerror(raw_server):
+    with pytest.raises(GlError, match="BadStatusLine"):
+        Client(raw_server(b"SSH-2.0-OpenSSH_9\r\n\r\n"), "tok").request("GET", "/user")
 
 
 def test_network_error_is_glerror(client):

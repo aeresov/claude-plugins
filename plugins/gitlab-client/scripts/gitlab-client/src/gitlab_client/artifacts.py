@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import shutil
 import zipfile
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import GlError, HttpError
@@ -21,7 +24,8 @@ def encode_artifact_path(p: str) -> str:
 
 
 def cache_path(cache_dir: Path, job_id: int) -> Path:
-    return cache_dir / f"job-{job_id}-artifacts.zip"
+    """`job-<id>-artifacts.zip`, the name up to 0.3.1, is never read: it may hold a download that was cut off."""
+    return cache_dir / f"job-{job_id}.artifacts.zip"
 
 
 def _route(project_id: int, *, job_id: int | None, ref: str | None, job: str | None, by_job: str, by_ref: str) -> tuple[str, dict | None]:
@@ -38,16 +42,17 @@ def _with_hint(e: HttpError, job_id: int | None) -> HttpError:
     return e
 
 
+def _check_zip(path: Path) -> None:
+    if not zipfile.is_zipfile(path):
+        raise GlError(f"GitLab's answer is not a zip archive ({path.stat().st_size} bytes): it was cut off, or a proxy or a sign-in page answered instead")
+
+
 def download_archive(client: Client, project_id: int, dest: Path, *, job_id: int | None = None, ref: str | None = None, job: str | None = None) -> int:
     path, query = _route(project_id, job_id=job_id, ref=ref, job=job, by_job="", by_ref="/download")
-    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(dest, "wb") as fh:
-            resp = client.request("GET", path, query=query, accept_json=False, stream_to=fh)
+        return client.download(path, dest, query=query, check=_check_zip)
     except HttpError as e:
-        dest.unlink(missing_ok=True)
         raise _with_hint(e, job_id) from None
-    return resp.bytes_written
 
 
 def fetch_file(client: Client, project_id: int, artifact_path: str, *, job_id: int | None = None, ref: str | None = None, job: str | None = None) -> bytes:
@@ -59,8 +64,17 @@ def fetch_file(client: Client, project_id: int, artifact_path: str, *, job_id: i
         raise _with_hint(e, job_id) from None
 
 
+@contextmanager
+def _open_archive(path: Path) -> Iterator[zipfile.ZipFile]:
+    try:
+        with zipfile.ZipFile(path) as zf:
+            yield zf
+    except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+        raise GlError(f"{path} is damaged ({e}); run the command again with --refresh") from None
+
+
 def list_archive(path: Path) -> list[tuple[int, str]]:
-    with zipfile.ZipFile(path) as zf:
+    with _open_archive(path) as zf:
         return [(info.file_size, info.filename) for info in zf.infolist() if not info.is_dir()]
 
 
@@ -68,7 +82,7 @@ def extract_archive(path: Path, dest: Path) -> int:
     """Extract into dest, refusing any entry that would land outside it. Returns the file count."""
     dest = dest.resolve()
     count = 0
-    with zipfile.ZipFile(path) as zf:
+    with _open_archive(path) as zf:
         for info in zf.infolist():
             target = (dest / info.filename).resolve()
             if target != dest and dest not in target.parents:

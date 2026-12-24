@@ -226,6 +226,28 @@ def test_api_out_does_not_clobber_the_destination_on_failure(run_gl, opener, tmp
     assert not (tmp_path / "keep.json.part").exists()
 
 
+def test_api_out_does_not_pass_off_a_cut_off_download_as_the_file(run_gl, opener, tmp_path):
+    dest = tmp_path / "keep.json"
+    dest.write_bytes(b"previous contents")
+    opener.add(200, b"half", {"Content-Length": "9"})
+    code, out, err = run_gl("api", "GET", "/projects/1/jobs/5/trace", "--out", str(dest))
+    assert code == 1 and out == "" and "cut off after 4 of 9 bytes" in err
+    assert dest.read_bytes() == b"previous contents" and [p.name for p in tmp_path.iterdir()] == ["keep.json"]
+
+
+def test_api_url_of_another_host_never_gets_the_token(run_gl, opener):
+    code, _, err = run_gl("api", "GET", "/user", "--url", "https://evil.example")
+    assert code == 2 and "https://evil.example" in err and opener.requests == []
+
+
+def test_project_can_be_given_as_an_id(run_gl, opener):
+    # How the triage follows a multi-project pipeline: a bridge names the downstream project by id only.
+    opener.add(200, dict(PROJECT_JSON, id=2)).add(200, [])
+    code, _, err = run_gl("api", "GET", "/projects/:project/pipelines/900/jobs", "--project", "2")
+    assert code == 0, err
+    assert opener.requests[0].full_url.endswith("/api/v4/projects/2")
+
+
 def test_api_out_creates_missing_parent_directories(run_gl, opener, tmp_path):
     opener.add(200, b"raw bytes")
     dest = tmp_path / "nested" / "dir" / "f.bin"

@@ -59,7 +59,7 @@ token_cmd: pass show work/gitlab-pat
 
 Precedence, highest first: CLI flags (`--url`, `--project`) → environment (`GITLAB_CLIENT_URL`, `GITLAB_CLIENT_TOKEN` — when the token env var is set, `token_cmd` is not run) → project file → user file.
 
-A project file can only pin `project`. `gl` ignores `url` and `token_cmd` there, with a warning: a checkout must not decide where your token is sent or what command fetches it. For a repo on a second instance, export `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN` for that repo instead.
+A project file can only pin `project`. `gl` ignores `url` and `token_cmd` there, with a warning: a checkout must not decide where your token is sent or what command fetches it. For a repo on a second instance, export `GITLAB_CLIENT_URL` and `GITLAB_CLIENT_TOKEN` for that repo instead. Set both: `gl` sends a token only to the instance it was configured for, so `GITLAB_CLIENT_URL` or `--url` alone, naming another host, is refused.
 
 ## What the assistant will and won't do
 
@@ -68,8 +68,8 @@ A project file can only pin `project`. `gl` ignores `url` and `token_cmd` there,
 | Class | Operations | Behaviour |
 |---|---|---|
 | **Refused** | merge, approve/unapprove, rebase, delete anything, erase job logs, repository writes (branches/tags/files — git does those locally), project/group/member/variable/hook/protected-branch settings, users, tokens, `sudo` | The assistant names the operation and hands it back to you — no curl workarounds. |
-| **Confirmed first** | create MR, update MR (title/description/labels/reviewers/close/reopen), post a note, start a discussion, reply to a thread, resolve a thread | The assistant shows the target, the exact text, and the command; sends only after an explicit yes. |
-| **Go and report** | retry/cancel a job or pipeline, play a manual job, trigger a pipeline, keep artifacts | Runs it, then reports the new id, status, and `web_url`. |
+| **Confirmed first** | create MR, update MR (title/description/labels/reviewers/close/reopen), post a note, start a discussion, reply to a thread, resolve a thread; play a manual job, retry a job that deploys or a pipeline in which one failed or was canceled | The assistant shows the target, the exact text (or the job, ref and variables), and the command; sends only after an explicit yes. |
+| **Go and report** | retry any other job or pipeline, cancel a job or pipeline, trigger a pipeline, keep artifacts | Runs it, then reports the new id, status, and `web_url`. |
 
 ## The `gl` CLI
 
@@ -85,14 +85,14 @@ gl artifacts JOB_ID [--list|--extract DIR|--file PATH [--out FILE]] · gl artifa
 gl version                      # GET /metadata; warns when the instance isn't 15.x
 ```
 
-Every subcommand takes `--url`, `--project`, `--remote`, `-q/--quiet`. Exit codes: **0** ok · **1** HTTP/network · **2** config/usage · **3** refused by the write policy.
+Every subcommand takes `--url` (same instance only), `--project`, `--remote`, `-q/--quiet`. Exit codes: **0** ok · **1** HTTP/network · **2** config/usage · **3** refused by the write policy.
 
 - **`:project`** in an `api` path expands to the URL-encoded resolved project (from `--project`, then `project:` in settings, then the `origin` remote), so `gl api GET /projects/:project/merge_requests` works from any clone.
 - **`--fields a,b.c`** projects each object to the listed dotted paths (`.N` indexes a list: `notes.0.body`) — a bare MR is ~2 KB of JSON, so lists without `--fields` waste context fast.
 
 ## Pipeline triage
 
-"Why is CI red?" runs the shared [pipeline-debugging procedure](skills/gitlab-client/references/pipeline-debugging.md) — in Claude Code as the bundled [`pipeline-debugger`](agents/pipeline-debugger.md) subagent (`Bash`, `Read`, `Grep`, `Glob` — no write tools at the harness level), in Codex delegated or inline: a read-only investigator that walks the failed pipeline including child pipelines, reads the failing jobs' logs section by section, correlates with the MR diff when there is one, and returns a compact report — the decisive log excerpt, the probable cause, a suggested next step — instead of pages of logs.
+"Why is CI red?" runs the shared [pipeline-debugging procedure](skills/gitlab-client/references/pipeline-debugging.md) — in Claude Code as the bundled [`pipeline-debugger`](agents/pipeline-debugger.md) subagent (`Bash`, `Read`, `Grep`, `Glob` — no write tools at the harness level), in Codex delegated or inline: a read-only investigator that walks the failed pipeline including the child and multi-project pipelines it triggered, reads the failing jobs' logs section by section (or GitLab's own message when `.gitlab-ci.yml` is invalid), correlates with the MR diff when there is one, and returns a compact report — the decisive log excerpt, the probable cause, a suggested next step — instead of pages of logs.
 
 ## Troubleshooting
 

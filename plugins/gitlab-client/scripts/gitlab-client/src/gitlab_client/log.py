@@ -6,18 +6,17 @@ and expose bounded views. The full log is never returned to the caller as one bl
 from __future__ import annotations
 
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .errors import GlError
 from .http import Client
 
 # CSI sequences (colours, erase-line, cursor moves) and OSC sequences (titles).
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-# section_start:<unix ts>:<name>[collapsed=true]  /  section_end:<unix ts>:<name>
-SECTION_RE = re.compile(r"section_(start|end):(\d+):([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?")
+# section_start:<unix ts>:<name>[collapsed=true]  /  section_end:<unix ts>:<name>, each followed by \r ESC[0K. Without
+# that GitLab doesn't take it for a marker either (Gitlab::Regex.build_trace_section_regex): it is a script being shown.
+SECTION_RE = re.compile(r"section_(start|end):(\d+):([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\r\x1b\[0K")
 # Not "skipped": retrying an earlier job makes GitLab run a skipped one, under the id it already has.
 TERMINAL = {"success", "failed", "canceled"}
 DEFAULT_TAIL = 150
@@ -45,6 +44,12 @@ def clean_line(raw: str, *, strip_ansi: bool = True) -> str:
 
 
 def parse_trace(raw: str, *, strip_ansi: bool = True) -> tuple[list[str], list[Section]]:
+    """The cleaned lines, and the runner's sections as ranges of them.
+
+    The runner writes a marker right behind whatever the script printed last. With no newline there, that output
+    shares a raw line with the next section's banner, so a raw line is taken apart at its markers: each piece is a
+    line of its own, in the section open at that point.
+    """
     lines: list[str] = []
     sections: list[Section] = []
     open_sections: dict[str, Section] = {}
@@ -53,7 +58,11 @@ def parse_trace(raw: str, *, strip_ansi: bool = True) -> tuple[list[str], list[S
     if raw_lines and raw_lines[-1] == "":
         raw_lines.pop()  # a trailing newline, not an empty last line
     for raw_line in raw_lines:
+        pos = 0
         for m in SECTION_RE.finditer(raw_line):
+            if clean_line(raw_line[pos : m.start()]).strip():
+                lines.append(clean_line(raw_line[pos : m.start()], strip_ansi=strip_ansi))
+            pos = m.end()
             kind, ts, name = m.group(1), int(m.group(2)), m.group(3)
             if kind == "start":
                 sec = Section(name, ts, None, len(lines), len(lines))
@@ -62,11 +71,8 @@ def parse_trace(raw: str, *, strip_ansi: bool = True) -> tuple[list[str], list[S
             elif name in open_sections:
                 sec = open_sections.pop(name)
                 sec.end_ts, sec.end_line = ts, len(lines)
-        stripped = SECTION_RE.sub("", raw_line)
-        cleaned = clean_line(stripped, strip_ansi=strip_ansi)
-        if stripped != raw_line and not clean_line(stripped).strip():
-            continue  # the line held only markers
-        lines.append(cleaned)
+        if pos == 0 or clean_line(raw_line[pos:]).strip():  # else nothing follows the last marker
+            lines.append(clean_line(raw_line[pos:], strip_ansi=strip_ansi))
     for sec in open_sections.values():
         sec.end_line = len(lines)
     return lines, sections
@@ -119,19 +125,7 @@ def fetch_trace(client: Client, project_id: int, job_id: int, cache_dir: Path, *
     final = job.get("status") in TERMINAL
     path = cache_path(cache_dir, job_id, final=final)
     if refresh or not final or not path.is_file():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # A download that fails must not become the cached log, and two at once must not write to one file.
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".part")
-        tmp = Path(name)
-        try:
-            with open(fd, "wb") as fh:
-                resp = client.request("GET", f"/projects/{project_id}/jobs/{job_id}/trace", accept_json=False, stream_to=fh)
-            expected = resp.header("content-length")
-            if expected not in ("", str(resp.bytes_written)):
-                raise GlError(f"job {job_id}: the log download was cut off after {resp.bytes_written} of {expected} bytes; run the command again")
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        client.download(f"/projects/{project_id}/jobs/{job_id}/trace", path)
     return job, path, path.stat().st_size
 
 

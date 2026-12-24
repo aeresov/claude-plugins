@@ -72,6 +72,42 @@ def test_parse_trace_sections_and_cleanup():
     assert section_body(lines, sections, "nope") is None
 
 
+# As the runner writes it when the script's last output has no newline: its next marker comes right behind.
+UNTERMINATED = (
+    "section_start:1:step_script\r\x1b[0K\x1b[0K\x1b[36;1mExecuting script\x1b[0;m\n"
+    "$ curl --fail-with-body https://x\n"
+    '\x1b[31m{"error":"permission denied for deploy key"}\x1b[0m'
+    "section_end:2:step_script\r\x1b[0Ksection_start:2:cleanup_file_variables\r\x1b[0K\x1b[0K\x1b[36;1mCleaning up project directory\x1b[0;m\n"
+    "section_end:3:cleanup_file_variables\r\x1b[0K\x1b[31;1mERROR: Job failed: exit code 22\n\x1b[0;m"
+)
+
+
+def test_blank_lines_are_kept():
+    assert parse_trace("a\n\nb\n")[0] == ["a", "", "b"]
+
+
+def test_the_last_output_survives_without_a_trailing_newline():
+    lines, sections = parse_trace(UNTERMINATED)
+    error = '{"error":"permission denied for deploy key"}'
+    assert lines[:5] == ["Executing script", "$ curl --fail-with-body https://x", error, "Cleaning up project directory", "ERROR: Job failed: exit code 22"]
+    assert section_body(lines, sections, "step_script") == lines[:3]
+    assert section_body(lines, sections, "cleanup_file_variables") == ["Cleaning up project directory"]
+    assert parse_trace(UNTERMINATED, strip_ansi=False)[0][2] == f"\x1b[31m{error}\x1b[0m"
+
+
+def test_progress_bar_right_before_a_marker_keeps_its_last_state():
+    lines, sections = parse_trace("section_start:1:a\r\x1b[0K\nDownloading 10%\rDownloading 100%\rsection_end:2:a\r\x1b[0K\n")
+    assert lines == ["Downloading 100%"] == section_body(lines, sections, "a")
+
+
+def test_a_marker_only_quoted_in_the_output_is_text():
+    # GitLab takes it for a marker only with \\r ESC[0K behind it; `set -x` and `cat` show the source of one.
+    quoted = "+ echo -e '\\e[0Ksection_start:1:my_section\\r\\e[0KMy header'"
+    lines, sections = parse_trace(quoted + "\n\x1b[0Ksection_start:1:my_section\r\x1b[0KMy header\n\x1b[0Ksection_end:4:my_section\r\x1b[0K\n")
+    assert lines == [quoted, "My header"]
+    assert [(s.name, s.start_line, s.end_line, s.duration) for s in sections] == [("my_section", 1, 2, 3)]
+
+
 def test_parse_trace_raw_keeps_ansi():
     lines, sections = parse_trace(TRACE, strip_ansi=False)
     assert "\x1b[32;1m$ pytest -q" in lines[3]
@@ -162,6 +198,7 @@ def test_two_readers_of_one_job_each_get_the_whole_log(tmp_path):
             out = kwargs["stream_to"]
             out.write(b"line1\n")
             out.flush()
+            assert list(tmp_path.glob("*.part"))  # next to the log, so the rename never crosses file systems
             if self.second is None:
                 self.second = ()
                 self.second = fetch_trace(self, 42, 5, tmp_path)
