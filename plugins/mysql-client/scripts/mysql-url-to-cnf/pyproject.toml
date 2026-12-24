@@ -1,9 +1,9 @@
 [project]
 name = "mysql-url-to-cnf"
-version = "0.7.0"
+version = "0.8.0"
 description = "Convert a mysql:// URL into a MySQL [client] option-file block. Part of the mysql-client Claude Code and Codex plugin."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 license = "AGPL-3.0-only"
 authors = [{ name = "aeresov" }]
 keywords = ["mysql", "mariadb", "dsn", "url"]
@@ -13,7 +13,7 @@ mysql-url-to-cnf = "mysql_url_to_cnf:main"
 
 [dependency-groups]
 dev = [
-    "pytest>=9.0",
+    "pytest>=8.4",
     "ruff>=0.12.1",
     "ty>=0.0.37",
 ]
@@ -24,7 +24,7 @@ build-backend = "uv_build"
 
 [tool.ruff]
 line-length = 180
-target-version = "py310"
+target-version = "py39"
 
 [tool.ruff.format]
 quote-style = "double"
@@ -46,7 +46,7 @@ ignore = []
 known-first-party = ["mysql_url_to_cnf"]
 
 [tool.ty.environment]
-python-version = "3.10"
+python-version = "3.9"
 root = ["./src", "./tests"]
 
 [tool.ty.src]

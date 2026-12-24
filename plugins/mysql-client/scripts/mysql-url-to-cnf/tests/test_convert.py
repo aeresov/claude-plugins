@@ -477,7 +477,7 @@ def test_rejects_percent_encoded_control_characters(control, component):
 def test_client_option_parser_preserves_escaped_values(tmp_path):
     mysql = shutil.which("mysql")
     if mysql is None:
-        pytest.skip("mysql client not installed")
+        pytest.skip("mysql client not installed")  # ty: ignore[too-many-positional-arguments]  -- ty misreads pytest 8.x's decorated skip()
     version = subprocess.run([mysql, "--version"], capture_output=True, text=True).stdout
     if client_flavor(version) == "mariadb":
         # MariaDB's client has no login-path file and no flag for one (it reports the flag as unknown yet still exits 0
@@ -488,7 +488,7 @@ def test_client_option_parser_preserves_escaped_values(tmp_path):
         isolated_parser = subprocess.run([mysql, "--no-defaults", *isolation, "--version"], capture_output=True, text=True)
         if isolated_parser.returncode != 0:
             # An older MySQL client without --no-login-paths; keep login-file isolation.
-            pytest.skip("client does not support isolated --no-login-paths parsing")
+            pytest.skip("client does not support isolated --no-login-paths parsing")  # ty: ignore[too-many-positional-arguments]  -- ty misreads pytest 8.x's decorated skip()
     config = tmp_path / "client.cnf"
     config.write_text(url_to_cnf("mysql://reader:secret@h/db%23name%5Cpath%22tail"))
     result = subprocess.run(
@@ -508,7 +508,7 @@ def test_client_option_parser_preserves_escaped_values(tmp_path):
 def test_installed_client_knows_every_option_the_cli_writes(tmp_path, mode):
     mysql = shutil.which("mysql")
     if mysql is None:
-        pytest.skip("mysql client not installed")
+        pytest.skip("mysql client not installed")  # ty: ignore[too-many-positional-arguments]  -- ty misreads pytest 8.x's decorated skip()
     converted = subprocess.run(
         [sys.executable, str(MODULE)],
         input="mysql://reader:secret@h/db?ssl-ca=/ca.pem&ssl-capath=/cas&ssl-cert=/c.pem&ssl-key=/k.pem&sslmode=" + mode,

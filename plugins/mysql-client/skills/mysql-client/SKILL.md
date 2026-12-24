@@ -30,7 +30,11 @@ The converter ships at `<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_
 
 Flow when the file is present:
 
-1. **Read the frontmatter.** Verify `connection_cmd` is set and non-empty. Missing or malformed → tell the user and stop. Do not guess.
+1. **Get the command** from the bundled script. Never open the settings file yourself: it may hold the URL, password included.
+   ```bash
+   python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/connection_cmd.py" '<the settings file>'
+   ```
+   It prints the `connection_cmd` for step 2. If the file holds a literal URL, that is a command with `--url` in it, which gets the URL from the file when step 2 runs it; don't run that one on its own. Non-zero exit → show its message and stop. Do not guess.
 2. **Provision lazily** (first time mysql is needed this turn), in **one** shell call:
    ```bash
    umask 077
@@ -39,7 +43,9 @@ Flow when the file is present:
    err="${cnf%.cnf}.err"
    set -o pipefail
    if ( cd '<project>' >/dev/null && { <connection_cmd> ; } ) 2>"$err" | python3 "<plugin-root>/scripts/mysql-url-to-cnf/src/mysql_url_to_cnf/__init__.py" >"$cnf" 2>>"$err" && [ -s "$cnf" ]
-   then rm -f "$err"; echo "cnf=$cnf"
+   then
+     rm -f "$err"; login=; [ ! -s "${MYSQL_TEST_LOGIN_FILE:-$HOME/.mylogin.cnf}" ] || login='MYSQL_TEST_LOGIN_FILE=/dev/null '
+     echo "cnf=$cnf"; echo "call=${login}mysql --defaults-file='$cnf' --safe-updates"
    else cat "$err"; rm -f "$cnf" "$err"; false
    fi
    ```
@@ -47,8 +53,9 @@ Flow when the file is present:
    `mktemp` creates a unique mode-600 file, so concurrent chats cannot overwrite each other's credentials. `$XDG_RUNTIME_DIR` is per-user, memory-backed and wiped at logout; `~/.cache` is the fallback. Retain the printed literal path for this turn: shell variables do not persist between calls. Reuse this file rather than provisioning again during the same turn.
    `connection_cmd`'s stdout (a URL with a password) and the converter's output (the INI) **must not** appear in your output. Never `cat` the `.cnf`. The captured stderr is safe to surface — neither `connection_cmd` nor the converter echoes the URL.
 3. **Non-zero exit** → the call has already printed the stderr and removed both files. Show it and **stop**. A non-URL from `connection_cmd` (recipe echo, an error line, empty output) makes the converter exit non-zero here — that's the intended guard. So does a TLS setting in the URL that it can't pass on; the message says what to change. Don't take the setting out to get connected: the connection could be weaker than the user asked for, so what replaces it is their decision.
-4. **Use the printed `cnf=` path** for every mysql call this turn: `mysql --defaults-file=<that path> --safe-updates -e '...'`. Write the literal path, not `$cnf` (the variable is gone in the next call). The file also opens every session read-only (rule 4). Combine with the safety perimeter below.
-5. **Delegating an investigation** → pass the literal path to the agent as the connection method (e.g. "use `mysql --defaults-file=/run/user/1000/mysql-client/client.ABCDEFGH.cnf`"). The caller owns the file's lifecycle; wait for the investigation to finish before deleting it.
+4. **Start every mysql call this turn with what `call=` printed**, then `-e '...'`. Write it out, not `$cnf` (the variable is gone in the next call). The file also opens every session read-only (rule 4). Combine with the safety perimeter below.
+   `MYSQL_TEST_LOGIN_FILE=/dev/null` in front means that the user has a `~/.mylogin.cnf`. MySQL's client reads that file after the option file, whatever `--defaults-file` says, so a default login stored there would send the query to another server without a word. Keep it on these calls, and never put it before a `--login-path` call, which needs the file.
+5. **Delegating an investigation** → pass the printed `call=` line to the agent as the connection method (e.g. "use `mysql --defaults-file='/run/user/1000/mysql-client/client.ABCDEFGH.cnf' --safe-updates`"). The caller owns the file's lifecycle; wait for the investigation to finish before deleting it.
 6. **Cleanup at end of turn**, including after a query or investigation fails. Substitute the exact printed path; do not rely on `$cnf` surviving into a separate shell call and do not delete another chat's files:
    ```bash
    rm -f '<the literal cnf= path printed above>'
@@ -85,7 +92,7 @@ The investigation procedure refuses writes and must be read in the investigating
 |-------------------------------------------------------|------------------------------------------------------|
 | Tabular result for a human                            | default `--table` (interactive) or pipe to `column`  |
 | Machine-parseable result (TSV)                        | `--batch` / `-B`, optionally `--skip-column-names`   |
-| Wide rows or single-row inspection                    | `--vertical` / trailing `\G`                         |
+| Wide rows or single-row inspection                    | `--vertical` / `-E` (`\G` fails in MySQL 9.4+)       |
 | Values containing tabs/newlines, no escaping          | `--raw` / `-r` (only with `--batch`; treat carefully)|
 | Large result set without blowing up client memory     | `--quick` / `-q`                                     |
 

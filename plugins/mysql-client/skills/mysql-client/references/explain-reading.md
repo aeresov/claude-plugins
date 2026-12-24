@@ -12,7 +12,7 @@ Three forms exist; pick deliberately.
 
 ```sql
 SET SESSION sql_select_limit = DEFAULT;
-EXPLAIN SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY\G
+EXPLAIN SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY;
 ```
 
 `EXPLAIN ANALYZE`, and `ANALYZE` on MariaDB, need the same line. They then run the whole query, so set the statement timeout too; on MariaDB `ERROR 1104` can stop them, which plain `EXPLAIN` never does.
@@ -29,11 +29,11 @@ Plain `EXPLAIN` doesn't run the statement, but the server may evaluate a derived
 
 MariaDB equivalents: `ANALYZE SELECT <stmt>` (since 10.1) and `ANALYZE FORMAT=JSON SELECT <stmt>`. The output is similar but not identical.
 
-Format: `EXPLAIN` output is wide; pipe to `\G`:
+Format: `EXPLAIN` output is wide, so run it with `-E` (one column per line), as every example here. Not `\G`: [MySQL's client from 9.4 refuses it](output-formats.md#vertical-mode--e).
 
-```sql
-EXPLAIN SELECT u.email, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id
-WHERE u.created_at > '2026-01-01' GROUP BY u.email\G
+```bash
+mysql … -E -e "EXPLAIN SELECT u.email, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id
+WHERE u.created_at > '2026-01-01' GROUP BY u.email"
 ```
 
 ## Column-by-column (tabular form)
@@ -95,7 +95,7 @@ Use when:
 - You want to see things flat-EXPLAIN doesn't show: `used_columns`, `attached_condition`, `index_condition`, `using_join_buffer` details.
 
 ```sql
-EXPLAIN FORMAT=JSON SELECT ...\G
+EXPLAIN FORMAT=JSON SELECT ...;
 ```
 
 Read it top-down; `query_block` → `nested_loop` → per-table sections.
@@ -103,7 +103,7 @@ Read it top-down; `query_block` → `nested_loop` → per-table sections.
 ## `EXPLAIN ANALYZE`
 
 ```sql
-EXPLAIN ANALYZE SELECT ...\G
+EXPLAIN ANALYZE SELECT ...;
 ```
 
 Output is an iterator tree (rooted at the top). Each node shows:
@@ -130,7 +130,7 @@ The `Cardinality` column is the optimizer's estimate of distinct values for each
 SET SESSION sql_select_limit = DEFAULT;   -- unless the real query has a LIMIT
 SET SESSION optimizer_trace = 'enabled=on';
 EXPLAIN SELECT ...;                       -- fills the trace too, without running the query
-SELECT trace FROM information_schema.optimizer_trace\G
+SELECT trace FROM information_schema.optimizer_trace;
 SET SESSION optimizer_trace = 'enabled=off';
 ```
 

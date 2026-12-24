@@ -13,7 +13,7 @@ Always filter `INFORMATION_SCHEMA` queries by `table_schema`. Without a filter y
 | List databases visible to you           | `SHOW DATABASES;`                                    |
 | List tables in a database               | `SHOW TABLES FROM <db>;` (or `USE <db>; SHOW TABLES;`) |
 | Table sizes / engines / row estimates   | `SHOW TABLE STATUS FROM <db> LIKE 'pat%';`           |
-| Canonical schema of a table             | `SHOW CREATE TABLE <db>.<t>\G`                       |
+| Canonical schema of a table             | `SHOW CREATE TABLE <db>.<t>;` with `-E`              |
 | Database default charset/collation      | `SHOW CREATE DATABASE <db>;`                         |
 | Columns of a table                      | `SHOW FULL COLUMNS FROM <db>.<t>;`                   |
 | Indexes of a table                      | `SHOW INDEX FROM <db>.<t>;`                          |
@@ -26,7 +26,7 @@ Always filter `INFORMATION_SCHEMA` queries by `table_schema`. Without a filter y
 | Storage engines                         | `SHOW ENGINES;`                                      |
 | Character sets and collations           | `SHOW CHARACTER SET;` / `SHOW COLLATION;`            |
 
-Use `\G` on `SHOW CREATE TABLE` — the output is one wide row and the default `--table` mode mangles it.
+Run `SHOW CREATE TABLE` with `mysql … -E` — the output is one wide row and the default `--table` mode mangles it.
 
 ## INFORMATION_SCHEMA cookbook
 
@@ -126,7 +126,7 @@ FROM information_schema.views
 WHERE table_schema = '<db>';
 ```
 
-`view_definition` is the canonical SELECT body (rewritten by the optimizer). For the original `CREATE VIEW` text, use `SHOW CREATE VIEW <db>.<v>\G`.
+`view_definition` is the canonical SELECT body (rewritten by the optimizer). For the original `CREATE VIEW` text, use `SHOW CREATE VIEW <db>.<v>;` with `-E`.
 
 ### Stored routines
 
@@ -137,7 +137,7 @@ WHERE routine_schema = '<db>'
 ORDER BY routine_type, routine_name;
 ```
 
-Body: `SHOW CREATE PROCEDURE <db>.<p>\G` / `SHOW CREATE FUNCTION <db>.<f>\G`. (No body column in `information_schema.routines` by default — it's `routine_definition` but truncated by some servers.)
+Body: `SHOW CREATE PROCEDURE <db>.<p>;` / `SHOW CREATE FUNCTION <db>.<f>;`, with `-E`. (No body column in `information_schema.routines` by default — it's `routine_definition` but truncated by some servers.)
 
 ### Triggers
 
@@ -171,11 +171,11 @@ Mixed collations across tables is one of the most-common causes of `Illegal mix 
 - **Filter by `table_schema`** every time. Without it, MySQL opens every table's metadata.
 - Some columns are computed lazily (e.g. `table_rows` for InnoDB); selecting them on huge schemas can be slow.
 - `INFORMATION_SCHEMA.COLUMNS` is particularly heavy — it's per-column rather than per-table.
-- The `sys` schema (built-in on MySQL 5.7+) exposes cached / formatted views over `INFORMATION_SCHEMA` + `performance_schema` that are sometimes cheaper to query. Example: `SELECT * FROM sys.schema_table_statistics WHERE table_schema = '<db>' ORDER BY rows_fetched DESC LIMIT 20;` — index of "which tables are read the most".
+- The `sys` schema (built in on MySQL 5.7+ and MariaDB 10.6+) exposes cached / formatted views over `INFORMATION_SCHEMA` + `performance_schema` that are sometimes cheaper to query. Example: `SELECT * FROM sys.schema_table_statistics WHERE table_schema = '<db>' ORDER BY rows_fetched DESC LIMIT 20;` — index of "which tables are read the most". It is empty while `performance_schema` is off, the default on MariaDB.
 
 ## MariaDB notes
 
 - All of the above works on MariaDB, with caveats:
   - `information_schema.user_statistics`, `client_statistics`, `index_statistics`, `table_statistics` exist *only when* the server has `userstat=ON` set. Default is off.
-  - MariaDB lacks the `sys` schema. Use `INFORMATION_SCHEMA` / `performance_schema` directly.
-  - MariaDB has additional system catalog views under `information_schema` (e.g. `KEY_PERIOD_USAGE`, `PERIOD_USAGE`) for application-time periods (SQL:2011), not present in MySQL.
+  - `performance_schema` is off by default: its tables, and the `sys` views on top of them (MariaDB 10.6+; no `sys` before), exist but stay empty. `SELECT @@performance_schema;` tells. `INFORMATION_SCHEMA` works as usual.
+  - MariaDB has additional system catalog views under `information_schema` (e.g. `PERIODS`, `KEY_PERIOD_USAGE` in 11.4+) for application-time periods (SQL:2011), not present in MySQL.
