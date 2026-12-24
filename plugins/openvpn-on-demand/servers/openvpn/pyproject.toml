@@ -22,6 +22,11 @@ dev = [
 [project.scripts]
 openvpn-mcp = "openvpn_mcp:main"
 
+[tool.uv]
+# `pyjwt[crypto]`, which mcp asks for, pulls it in; this server never loads it. In the venv it would hide the system's, and
+# the system's pyOpenSSL, which openvpn3 imports, works only with that one. The marker is never true: not installed.
+override-dependencies = ["cryptography; sys_platform == 'never'"]
+
 [build-system]
 requires = ["uv_build>=0.11.7,<0.12"]
 build-backend = "uv_build"

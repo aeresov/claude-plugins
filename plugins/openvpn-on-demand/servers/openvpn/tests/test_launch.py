@@ -8,6 +8,8 @@ import os
 import shutil
 import stat
 import subprocess
+import sysconfig
+from importlib.metadata import distributions
 from pathlib import Path
 
 import pytest
@@ -184,6 +186,13 @@ def test_managed_venv_on_another_python_version_is_replaced(tmp_path, recorded):
     project.venv.mkdir()
     (project.venv / "pyvenv.cfg").write_text(MANAGED_CFG.replace("version_info = 3.12", f"version_info = {recorded}"))  # e.g. what a bare `uv sync` built
     assert project.launch()[0] == "venv --python 3.12 --quiet"
+
+
+def test_the_venv_leaves_the_system_its_own_cryptography():
+    # Packages in the venv hide the system's. openvpn3 imports the distribution's pyOpenSSL, which works only with the
+    # `cryptography` (and `cffi`) the distribution built it for. These tests run in a venv installed from uv.lock.
+    installed = {dist.name.lower() for dist in distributions(path=[sysconfig.get_path("purelib"), sysconfig.get_path("platlib")])}
+    assert "mcp" in installed and not installed & {"cryptography", "cffi", "pyopenssl", "dbus-python", "six"}
 
 
 def test_the_default_system_interpreter_is_usr_bin_python3():

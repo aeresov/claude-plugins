@@ -32,17 +32,18 @@ from . import ovpn2
 __version__ = _pkg_version("openvpn-mcp")
 
 
-def _import_openvpn3() -> tuple[Any, Any]:
-    """The openvpn3 backend's two modules, or ``(None, None)`` where they don't import."""
+def _import_openvpn3() -> tuple[Any, Any, str]:
+    """The openvpn3 backend's two modules and ``""``, or ``(None, None, why)`` where they don't import."""
     try:
         # Both ship as system packages (python3-dbus, openvpn3-client) reached via
         # --system-site-packages; no venv-only environment can see them, so the type checker takes them as Any.
         import dbus as dbus_module
         import openvpn3 as openvpn3_module
-    except ImportError:
-        # Not an error by itself: a host without openvpn3-linux can still have the OpenVPN 2 backend.
-        return None, None
-    return dbus_module, openvpn3_module
+    except Exception as e:
+        # Not an error by itself: a host without openvpn3-linux can still have the OpenVPN 2 backend. Not only
+        # ImportError: openvpn3 imports the system's pyOpenSSL, which ends in AttributeError on a wrong `cryptography`.
+        return None, None, f"{type(e).__name__}: {e}"
+    return dbus_module, openvpn3_module, ""
 
 
 def _dbus_errors() -> tuple[type[BaseException], ...]:
@@ -51,7 +52,8 @@ def _dbus_errors() -> tuple[type[BaseException], ...]:
 
 dbus: Any
 openvpn3: Any
-dbus, openvpn3 = _import_openvpn3()
+_import_problem: str
+dbus, openvpn3, _import_problem = _import_openvpn3()
 
 # openvpn3 failure surface: D-Bus method errors + RuntimeError from manager __ping().
 _DBUS_ERRORS = _dbus_errors()
@@ -75,7 +77,7 @@ def _select_backend() -> str:
         if wanted not in have:
             raise NoBackend(f"{BACKEND_ENV}={wanted!r} is not a backend; use 'openvpn3' or 'openvpn2'. {_ENV_IS_FIXED}.")
         if not have[wanted]:
-            found = ovpn2.version_problem() if wanted == "openvpn2" else None
+            found = ovpn2.version_problem() if wanted == "openvpn2" else f"Its Python modules don't load ({_import_problem})."
             raise NoBackend(
                 f"{BACKEND_ENV}={wanted} was asked for, but that backend isn't usable on this host. {found + ' ' if found else ''}"
                 f"Install it, {_CALL_AGAIN}. Or pick the other backend: {_ENV_IS_FIXED}."
@@ -87,7 +89,7 @@ def _select_backend() -> str:
         # openvpn3-linux is on this host but its Python modules don't import here: a broken setup (python3-dbus missing,
         # a venv without system site-packages), not a host that should quietly be driven through OpenVPN 2 instead.
         raise NoBackend(
-            "openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported. Install the 'python3-dbus' and 'openvpn3-client' "
+            f"openvpn3 is installed, but 'dbus' and/or 'openvpn3' can't be imported ({_import_problem}). Install the 'python3-dbus' and 'openvpn3-client' "
             f"system packages, {_CALL_AGAIN}. If both are installed, the server's venv doesn't see system site-packages: delete "
             "servers/openvpn/.venv and restart the client to have it rebuilt. Where /usr/bin/python3 is older than 3.10 that can't help: "
             f"the server runs on a Python of its own there and can't use openvpn3. To use OpenVPN 2 on this host instead, set {BACKEND_ENV}=openvpn2."
@@ -109,11 +111,11 @@ BACKEND: str | None = None
 def _backend() -> str:
     """The backend this process drives; raises ``NoBackend`` while the host has none. Every call looks again until one
     is found, so a client installed after the server started works without restarting anything."""
-    global BACKEND, dbus, openvpn3, _DBUS_ERRORS
+    global BACKEND, dbus, openvpn3, _import_problem, _DBUS_ERRORS
     if BACKEND is None:
         if dbus is None:
             importlib.invalidate_caches()  # a directory listing cached from before the packages were installed
-            dbus, openvpn3 = _import_openvpn3()
+            dbus, openvpn3, _import_problem = _import_openvpn3()
             _DBUS_ERRORS = _dbus_errors()
         BACKEND = _select_backend()
     return BACKEND
