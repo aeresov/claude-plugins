@@ -74,6 +74,84 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MCP manifests must be present for both clients"):
             CHECKER.check(self.root)
 
+    def grant(self, rule):
+        path = self.root / "plugins/mysql-client/commands/doctor.md"
+        original = (ROOT / "plugins/mysql-client/commands/doctor.md").read_text()
+        path.write_text(original.replace("Bash(mysql --version)", f"Bash(mysql --version), Bash({rule})" if rule else "Bash"))
+
+    def test_grants_that_run_or_overwrite_anything_are_rejected(self):
+        for rule in (
+            "python3 -c *",
+            "python3 *",
+            "python* -B -m pytest_httpchain.cli validate *",
+            "*/bin/python* -B -m pytest_httpchain.cli validate *",
+            "./.venv/bin/python -c *",
+            "sed -n *",
+            "sort *",
+            "*",
+            "",
+            "python3.13 *",
+            "X=1 python3 *",
+            "timeout 5 python3 *",
+            "make *",
+            "git *",
+            "python3:*",
+        ):
+            with self.subTest(rule=rule):
+                self.grant(rule)
+                with self.assertRaisesRegex(ValueError, "mysql-client.*too broad"):
+                    CHECKER.check(self.root)
+
+    def test_grants_in_a_yaml_list_are_checked_in_every_quoting(self):
+        path = self.root / "plugins/pytest-httpchain/commands/doctor.md"
+        original = path.read_text()
+        for item in ("Bash(sed -n *)", '"Bash(sed -n *)"', "'Bash(sed -n *)'", "Bash(sed -n *) # probe", "Bash", "Bash()"):
+            with self.subTest(item=item):
+                path.write_text(original.replace("  - Read\n", f"  - {item}\n  - Read\n"))
+                with self.assertRaisesRegex(ValueError, "pytest-httpchain.*too broad"):
+                    CHECKER.check(self.root)
+
+    def test_grants_in_a_one_line_list_are_checked_in_every_spelling(self):
+        # Claude Code takes each of these forms, and ran `python3 -c ...` without asking under every one.
+        path = self.root / "plugins/mysql-client/commands/doctor.md"
+        original = path.read_text()
+        line = next(line for line in original.splitlines() if line.startswith("allowed-tools:"))
+        for grants in (
+            "allowed-tools: Read Bash(git status) Bash(python3 *)",
+            "allowed-tools: Bash(python3 *) Read Glob",
+            "allowed-tools: Read Bash Glob",
+            "allowed-tools: [Read, Bash(python3 *)]",
+            'allowed-tools: ["Read", "Bash(python3 *)"]',
+            '"allowed-tools": Bash(python3 *), Read',
+        ):
+            with self.subTest(grants=grants):
+                path.write_text(original.replace(line, grants))
+                with self.assertRaisesRegex(ValueError, "mysql-client.*too broad"):
+                    CHECKER.check(self.root)
+
+    def test_a_command_without_grants_is_named_in_the_error(self):
+        path = self.root / "plugins/mysql-client/commands/doctor.md"
+        path.write_text("".join(line for line in path.read_text().splitlines(True) if not line.startswith("allowed-tools:")))
+        with self.assertRaisesRegex(ValueError, "mysql-client/commands/doctor.md: no allowed-tools"):
+            CHECKER.check(self.root)
+
+    def test_a_description_may_mention_bash(self):
+        path = self.root / "plugins/mysql-client/commands/doctor.md"
+        path.write_text(path.read_text().replace("description: ", "description: Runs Bash, reads files. ", 1))
+        CHECKER.check(self.root)
+
+    def test_grants_for_one_command_are_accepted(self):
+        for rule in (
+            "python3 --version",
+            "python3 -I -c 'import dbus'",
+            'python3 "${CLAUDE_PLUGIN_ROOT}/setup-checklist.md" *',
+            "test -f *",
+            "grep *",
+        ):
+            with self.subTest(rule=rule):
+                self.grant(rule)
+                CHECKER.check(self.root)
+
 
 class RecipeTests(unittest.TestCase):
     def setUp(self):
@@ -114,6 +192,34 @@ class RecipeTests(unittest.TestCase):
         result = self.run_recipe(self.mysql_recipe("printf '%s' 'not-a-url'"))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((self.directory / "mysql-client").iterdir()), [])
+
+    def test_gitlab_settings_probe_prints_key_names_and_never_a_value(self):
+        checklist = (ROOT / "plugins/gitlab-client/setup-checklist.md").read_text()
+        probe = next(line for line in re.findall(r"`(grep .*?)`(?: |$)", checklist, re.M) if "token_cmd" in line)
+        settings = self.directory / "settings.md"
+
+        def run(text):
+            settings.write_bytes(text.encode())
+            result = self.run_recipe(probe.replace("FILE", str(settings)))
+            self.assertNotRegex(result.stdout + result.stderr, "SECRET|gitlab.example")
+            return [line.rstrip() for line in result.stdout.splitlines()]
+
+        body = "\nNote: SECRET free text\n"
+        self.assertEqual(
+            run(f"---\nurl: https://gitlab.example.com/SECRET\ntoken_cmd: echo SECRET\n---\n{body}"),
+            ["1:---", "2:url: https://", "3:token_cmd:", "4:---", "6:Note:"],
+        )
+        self.assertEqual(
+            run(f"---\n# comment\nurl: gitlab.example.com\ntoken_cmd: |\n  echo SECRET\n---\n{body}"),
+            ["1:---", "3:url:", "4:token_cmd:", "6:---", "8:Note:"],
+        )
+        # `gl` strips the lines it reads, so CRLF files and a `---` with trailing spaces are fine.
+        self.assertEqual(
+            run("--- \r\nurl: https://gitlab.example.com\r\ntoken_cmd: echo SECRET\r\n---\r\n"),
+            ["1:---", "2:url: https://", "3:token_cmd:", "4:---"],
+        )
+        # An empty token_cmd is listed a second time.
+        self.assertEqual(run("---\nurl: 'https://gitlab.example.com'\ntoken_cmd: \n---\n"), ["1:---", "2:url: 'https://", "3:token_cmd:", "4:---", "3:token_cmd:"])
 
     def test_vpn_fallback_identifiers_are_unique_and_private(self):
         recipe = self.recipe("openvpn-on-demand", "vpn-on-demand", "<provision-cmd>", "printf '%s' 'test-vpn-config'")
